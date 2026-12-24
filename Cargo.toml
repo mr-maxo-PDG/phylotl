@@ -1,0 +1,18 @@
+[package]
+name = "phylotl"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Maxwell Pliskin // Petri Dish Games <maxwell@petridish.games>"]
+description = "Grows whole worlds from one rule: flow builds structure, and structure changes the flow"
+repository = "https://github.com/mr-maxo-PDG/phylotl"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+[profile.dev]
+opt-level = 2
