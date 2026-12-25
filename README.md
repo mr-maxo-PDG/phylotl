@@ -1,6 +1,6 @@
 # Phylotl
 
-Phylotl grows whole worlds from one rule: **flow builds structure, and structure changes the flow.**
+Phylotl grows whole worlds from one rule: **flow builds structure, and structure changes flow.**
 
 Give it a seed. It lays down rock, opens caves, grows plants, networks and animals, runs a year of weather over them, and draws the result as a cutaway picture. It has no lists of species, biomes or tree types.
 
