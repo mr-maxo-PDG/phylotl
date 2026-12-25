@@ -1,3 +1,5 @@
+<img src="docs/media/icon.png" alt="Phylotl icon: a golden root splitting around a glowing crystal and joining again" width="160">
+
 # Phylotl
 
 Phylotl grows whole worlds from one rule: **flow builds structure, and structure changes flow.**
