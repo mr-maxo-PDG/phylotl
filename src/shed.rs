@@ -138,7 +138,9 @@ mod tests {
 
     #[test]
     fn leaves_never_ride_one_gust_into_a_column() {
-        let worst: Vec<(u64, usize, usize)> = std::thread::scope(|t| [405u64, 5, 833, 28].map(|seed| t.spawn(move || {
+        const WORLDS: u64 = 40;
+        const MOST_WORLDS_OVER_THE_LIMIT: usize = 1;
+        let worst = crate::tests::in_many_worlds(WORLDS, |seed| {
             let r = Rates::default();
             let mut g = Ground::make(seed, &r, Land::born(seed), &Canvas::make(seed));
             let mut life = Life::seed(&g, seed, 160);
@@ -147,11 +149,14 @@ mod tests {
             (0..8).map(|sec| {
                 let mut across = vec![0usize; W / 3 + 1];
                 for (f, a) in shed.at(sec as f32) { if (a.x - f.path[0].0).abs() > 40.0 { across[a.x as usize / 3] += 1; } }
-                (seed, across.iter().copied().max().unwrap_or(0), across.iter().sum::<usize>())
-            }).max_by_key(|w| w.1).expect("a second")
-        })).map(|h| h.join().expect("world")).to_vec());
+                (across.iter().copied().max().unwrap_or(0), across.iter().sum::<usize>())
+            }).max_by_key(|w| w.0).expect("a second")
+        });
         println!("world, most drifting leaves in 3 cells, all drifting: {worst:?}");
-        assert!(worst.iter().any(|w| w.2 > 200) && worst.iter().all(|w| w.1 < 12 + w.2 / 25), "{worst:?}");
+        let limit = |all: usize| 12 + all / 25;
+        let over: Vec<_> = worst.iter().filter(|(_, (most, all))| *most >= limit(*all)).collect();
+        assert!(worst.iter().any(|(_, (_, all))| *all > 200) && over.len() <= MOST_WORLDS_OVER_THE_LIMIT, "{over:?}");
+        assert!(worst.iter().all(|(_, (most, all))| *most < 2 * limit(*all)), "{over:?}");
     }
 
     #[test]

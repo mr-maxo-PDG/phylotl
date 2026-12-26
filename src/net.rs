@@ -88,7 +88,7 @@ impl Net {
         let food_each = ((90.0 + rng.unit() * 110.0) * (kinds.len() as f32 / FEWEST_KINDS as f32).sqrt() * FOOD_FOR_THREE_KINDS_OVER_FOOD_FOR_TWO / kinds.len() as f32) as usize;
         let mut net = Net { kinds, ..Net::default() };
         let mut held = vec![false; GN];
-        for which in 0..net.kinds.len() { net.spread(g, seed ^ (which as u64) << 32, which, food_each, &mut held, &mut rng); }
+        for which in 0..net.kinds.len() { net.spread(g, seed ^ (which as u64) << 32, which, food_each, &mut held); }
         net.give_light_and_food(g);
         net
     }
@@ -111,10 +111,11 @@ impl Net {
         }).collect()
     }
 
-    fn find_food(g: &Ground, kind: &Kind, ease: &[f32], held: &[bool], most: usize, rng: &mut Rng) -> Vec<usize> {
+    fn find_food(g: &Ground, kind: &Kind, ease: &[f32], held: &[bool], most: usize, seed: u64) -> Vec<usize> {
         let mut food = vec![];
-        for _ in 0..40_000 {
+        for tries in 0..40_000u64 {
             if food.len() >= most { break; }
+            let mut rng = Rng::new(seed ^ 0x3EB ^ (tries + 1) << 16);
             let n = (2 + (rng.unit() * (GH - 5) as f32) as usize) * GW + 2 + (rng.unit() * (GW - 5) as f32) as usize;
             if ease[n] <= 0.01 || held[n] { continue; }
             let i = home(n);
@@ -137,13 +138,13 @@ impl Net {
         }).collect()
     }
 
-    fn spread(&mut self, g: &Ground, seed: u64, which: usize, most_food: usize, held: &mut [bool], rng: &mut Rng) {
+    fn spread(&mut self, g: &Ground, seed: u64, which: usize, most_food: usize, held: &mut [bool]) {
         let kind = self.kinds[which];
         let mut k = Self::ease(g, seed, &kind, held);
         let most_food = (most_food as f32 * (0.35 + 0.65 * kind.many_small) / (kind.hubs as f32).powf(0.35)) as usize;
-        let mut food = Self::find_food(g, &kind, &k, held, most_food.max(LEAST_FOOD), rng);
+        let mut food = Self::find_food(g, &kind, &k, held, most_food.max(LEAST_FOOD), seed);
         if food.len() < LEAST_FOOD { return; }
-        let surfacing = Self::places_to_surface(g, &k, held, &food, rng);
+        let surfacing = Self::places_to_surface(g, &k, held, &food, &mut Rng::new(seed ^ 0x3ED));
         food.extend(&surfacing);
         let hub = |round: usize| food[(round % kind.hubs) * food.len() / kind.hubs];
         let mut borne = Borne::new();
@@ -158,11 +159,12 @@ impl Net {
         self.threads.extend(borne.iter().map(|((a, b), f)| Thread { a: places[a], b: places[b], r: ((0.18 + 0.30 * (f * share).sqrt()) * kind.habit.stout.sqrt()).min(THICKEST_CORD_CELLS) * zoom.sqrt(), kind: which }));
         for n in places.keys() { for near in [*n, n + 3, n - 3, n + 3 * GW, n.saturating_sub(3 * GW)] { if near < GN { held[near] = true; } } }
         for n in food.iter().filter(|n| places.contains_key(n)) {
+            let mut rng = Rng::of_place(seed ^ 0x3EC, ((*n % GW) as f32, (*n / GW) as f32));
             let sites = 14 + ((1300.0 - 1000.0 * kind.many_small) * rng.unit().cube()) as usize;
-            let links = growth::grow(places[n], &kind.habit, sites, zoom, |x, y| Self::eaten_through(g, x, y), rng);
+            let links = growth::grow(places[n], &kind.habit, sites, zoom, |x, y| Self::eaten_through(g, x, y), &mut rng);
             self.threads.extend(links.iter().map(|l| Thread { a: l.a, b: l.b, r: l.r, kind: which }));
         }
-        self.bear_fruit(g, which, &borne, &surfacing, zoom, rng);
+        self.bear_fruit(g, which, &borne, &surfacing, zoom, seed);
     }
 
     fn drawn_taut(g: &Ground, seed: u64, borne: &Borne) -> BTreeMap<usize, (f32, f32)> {
@@ -190,7 +192,7 @@ impl Net {
         }
     }
 
-    fn bear_fruit(&mut self, g: &Ground, which: usize, borne: &Borne, surfacing: &[usize], zoom: f32, rng: &mut Rng) {
+    fn bear_fruit(&mut self, g: &Ground, which: usize, borne: &Borne, surfacing: &[usize], zoom: f32, seed: u64) {
         let most = self.fruits.len() + (MOST_FRUITS as f32 * (0.15 + 0.85 * self.kinds[which].fruitful)) as usize / self.kinds.len();
         let mut busy: Vec<(f32, usize)> = borne.iter().map(|((a, _), f)| (*f, *a)).filter(|(_, a)| beside_cave(g, home(*a))).collect();
         busy.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -207,7 +209,7 @@ impl Net {
             let Some(d) = (0..DEPTH_BELOW_THE_SURFACE_CELLS + 3).find(|d| g.open(spot(x + nx * *d as f32, y + ny * *d as f32))) else { continue };
             let (x, y) = (x + nx * d as f32, y + ny * d as f32);
             let room = (1..if above { 200 } else { 40 }).take_while(|d| g.open(spot(x + nx * *d as f32, y + ny * *d as f32))).count() as f32;
-            let grown = rng.unit();
+            let grown = hash(seed ^ 0x3EE, n as i64, 0);
             let size = if above { SMALLEST_SURFACE_FRUIT_CELLS * (LARGEST_SURFACE_FRUIT_CELLS / SMALLEST_SURFACE_FRUIT_CELLS).powf(grown.powf(1.4)) } else { (2.5 + 42.0 * grown.cube()) * (0.7 + 0.1 * f.sqrt()) * zoom }.min(room * 0.6);
             if size < 2.2 || self.fruits.iter().any(|o| (o.x - x).hypot(o.y - y) < 0.55 * (o.size + size)) { continue; }
             self.fruits.push(Fruit { x, y, off_wall: (nx, ny), size, kind: which });

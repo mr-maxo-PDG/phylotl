@@ -48,7 +48,7 @@ impl Life {
             let mut c = b.chase;
             c.rest = c.rest.saturating_sub(1);
             let ((x, y, _), sight) = (b.mouth().expect("movers have mouths"), b.sees_as_far_as(g));
-            let mut rng = Rng::new(seed ^ 0x4A07 ^ (self.tick as u64) << 24 ^ who as u64);
+            let mut rng = Rng::of_place(seed ^ 0x4A07 ^ (self.tick as u64) << 24, b.born);
             let worth_it = |i: usize| { let o = &self.bodies[i]; o.alive && b.could_eat(o) };
             let full = b.store > 0.95 * b.holds_at_most();
             if c.quarry.is_some_and(|q| !worth_it(q) || full || b.store < STORE_KEPT_FOR_THE_WAY_BACK || c.ticks > TICKS_BEFORE_GIVING_UP) { c = Chase { rest: TICKS_OF_REST_AFTER, ..Default::default() }; }

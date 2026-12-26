@@ -3,14 +3,22 @@ use crate::history::{Made, CW};
 use crate::law::Powers;
 use crate::rng::{fbm, hash, Rng};
 use crate::traffic::{cell, node, settle, smoothed, Hub, Ways, GN};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 const FEWEST_POCKETS: usize = 2;
-const MORE_POCKETS: f32 = 9.0;
+const MORE_POCKETS: f32 = 14.0;
 const CREEP_LOOKS_AHEAD_CELLS: usize = 16;
 const LONGEST_CREEP_CELLS: usize = 160;
 const SHARE_OF_COLOUR_FROM_THE_ROCK: f32 = 0.72;
 const LEAST_BRIGHTNESS_OF_A_FLUID: f32 = 118.0;
-const TRIES_AT_A_POCKET: usize = 900;
+const TRIES_AT_A_POCKET: usize = 500;
+const SMALLEST_POCKET_AREA: f32 = 45.0;
+const LARGEST_OVER_SMALLEST_POCKET: f32 = 110.0;
+const SHRINKS_EACH_TIME_IT_FINDS_NO_ROOM: f32 = 0.99;
+const HELP_FROM_AN_OPEN_CRACK: f32 = 5.0;
+const HARDER_TO_EAT_UP_OR_DOWN: f32 = 1.5;
+const ROUNDS_OF_SMOOTHING_A_POCKET: usize = 2;
 const LEAST_COVER_CELLS: f32 = 5.0;
 const NEAREST_CEILING_CELLS: usize = 8;
 const FARTHEST_CEILING_CELLS: usize = 170;
@@ -21,6 +29,8 @@ const LEAST_BETWEEN_EXITS_CELLS: usize = 6;
 const GATHERS: f32 = 0.55;
 const PULLS_ON_A_SEEP: usize = 3;
 const WIDEST_WETTED_CELLS: f32 = 26.0;
+const LEAST_DRAINED: f32 = 0.18;
+const DRAINED_BY_MANY_EXITS: f32 = 0.45;
 const CRACK_OPENED_BY_ALL_OF_IT: f32 = 0.6;
 
 #[derive(Clone, Copy, Debug)]
@@ -30,21 +40,61 @@ pub struct Vein { pub a: (f32, f32), pub b: (f32, f32), pub flow: f32, pub tint:
 pub struct Film { pub path: Vec<(f32, f32)>, pub flow: f32, pub tint: [f32; 3] }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Wet { pub i: usize, pub under_top: f32, pub over_bed: f32, pub tint: [f32; 3] }
+pub struct Wet { pub i: usize, pub under_line: f32, pub deepest: f32, pub off_the_wall: f32, pub tint: [f32; 3] }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Exit { pub x: f32, pub ceiling: f32, pub floor: f32, pub flow: f32, pub tint: [f32; 3] }
 
 #[derive(Clone, Default)]
-pub struct Seep { pub veins: Vec<Vein>, pub exits: Vec<Exit>, pub films: Vec<Film>, pub pools: Vec<Wet>, pub fed: Vec<f32> }
+pub struct Seep { pub veins: Vec<Vein>, pub exits: Vec<Exit>, pub films: Vec<Film>, pub pools: Vec<Wet>, pub pockets: Vec<usize>, pub fed: Vec<f32> }
 
-struct Pocket { x: f32, y: f32, wide: f32, high: f32 }
+struct Pocket { x: f32, y: f32, wide: f32, high: f32, cells: Vec<usize>, held: Vec<bool> }
 
 impl Pocket {
-    fn holds(&self, seed: u64, x: f32, y: f32) -> bool {
-        let ragged = 0.62 + 0.76 * fbm(seed ^ 0x601, x / 9.0, y / 6.0);
-        ((x - self.x) / self.wide).hypot((y - self.y) / self.high) < ragged
+    fn of(mut cells: Vec<usize>) -> Self {
+        cells.sort_unstable();
+        let (left, right) = cells.iter().fold((W, 0), |(l, r), i| (l.min(i % W), r.max(i % W)));
+        let (top, bottom) = (cells[0] / W, cells[cells.len() - 1] / W);
+        let mut held = vec![false; N];
+        for i in &cells { held[*i] = true; }
+        Pocket { x: 0.5 * (left + right) as f32, y: 0.5 * (top + bottom) as f32, wide: 0.5 * (right - left + 1) as f32, high: 0.5 * (bottom - top + 1) as f32, cells, held }
     }
+
+    fn holds(&self, (x, y): (f32, f32)) -> bool { x >= 0.0 && y >= 0.0 && x < W as f32 && y < H as f32 && self.held[at(x as usize, y as usize)] }
+
+    fn lowest(&self) -> usize { self.cells[self.cells.len() - 1] }
+}
+
+pub fn cells_from(is_start: impl Fn(usize) -> bool) -> Vec<f32> {
+    const SLANT: f32 = std::f32::consts::SQRT_2;
+    let mut far: Vec<f32> = (0..N).map(|i| if is_start(i) { 0.0 } else { f32::MAX }).collect();
+    for y in 1..H - 1 { for x in 1..W - 1 { let i = at(x, y); far[i] = far[i].min(far[i - 1] + 1.0).min(far[i - W] + 1.0).min(far[i - W - 1] + SLANT).min(far[i - W + 1] + SLANT); } }
+    for y in (1..H - 1).rev() { for x in (1..W - 1).rev() { let i = at(x, y); far[i] = far[i].min(far[i + 1] + 1.0).min(far[i + W] + 1.0).min(far[i + W + 1] + SLANT).min(far[i + W - 1] + SLANT); } }
+    far
+}
+
+fn withstands(g: &Ground, i: usize) -> f32 {
+    let (rock, x, y) = (g.matter(i), (i % W) as f32, (i / W) as f32);
+    let grain = 0.35 + 1.5 * fbm(g.seed ^ 0x601, x / 11.0, y / 6.0) + 0.5 * hash(g.seed ^ 0x606, i as i64, 0);
+    (0.15 + rock.hard).sq() / (0.12 + rock.solv) * grain.sq() / (1.0 + HELP_FROM_AN_OPEN_CRACK * (12.0 * g.k[i]).min(1.0))
+}
+
+fn eat(g: &Ground, may: &dyn Fn(usize) -> bool, from: usize, area: usize) -> Vec<usize> {
+    let mut held = std::collections::BTreeSet::new();
+    let mut edge = BinaryHeap::from([Reverse((0u32, from))]);
+    while let Some(Reverse((spent, i))) = edge.pop() {
+        if held.len() >= area { break; }
+        if !held.insert(i) { continue; }
+        for (n, hard) in [(i - 1, 1.0), (i + 1, 1.0), (i - W, HARDER_TO_EAT_UP_OR_DOWN), (i + W, HARDER_TO_EAT_UP_OR_DOWN)] {
+            if may(n) && !held.contains(&n) { edge.push(Reverse((spent.saturating_add((200.0 * hard * withstands(g, n)) as u32 + 1), n))); }
+        }
+    }
+    for _ in 0..ROUNDS_OF_SMOOTHING_A_POCKET {
+        let round = |i: usize| [i - W - 1, i - W, i - W + 1, i - 1, i + 1, i + W - 1, i + W, i + W + 1];
+        let near: std::collections::BTreeSet<usize> = held.iter().flat_map(|i| round(*i)).chain(held.iter().copied()).collect();
+        held = near.into_iter().filter(|i| may(*i) && { let n = round(*i).iter().filter(|o| held.contains(o)).count(); n >= 5 || (n >= 3 && held.contains(i)) }).collect();
+    }
+    held.into_iter().collect()
 }
 
 fn is_ceiling(g: &Ground, i: usize) -> bool {
@@ -56,20 +106,24 @@ fn ceiling_below(g: &Ground, x: usize, from: usize) -> Option<usize> {
 }
 
 fn find_pocket(g: &Ground, rng: &mut Rng) -> Option<Pocket> {
-    (0..TRIES_AT_A_POCKET).find_map(|_| {
-        let wide = 6.0 + 34.0 * rng.unit().cube();
-        let p = Pocket { x: rng.range(wide + 12.0, W as f32 - wide - 12.0), y: rng.range(12.0, H as f32 - 50.0), wide, high: wide * rng.range(0.28, 0.75) };
-        let bottom = (p.y + 1.4 * p.high) as usize + NEAREST_CEILING_CELLS;
-        if bottom + 30 > H { return None; }
-        ceiling_below(g, p.x as usize, bottom)?;
-        let clear = (0..32).all(|k| {
-            let turn = std::f32::consts::TAU * k as f32 / 32.0;
-            [0.5, 1.0].iter().all(|out| {
-                let (x, y) = (p.x + out * (1.4 * p.wide + LEAST_COVER_CELLS) * turn.cos(), p.y + out * (1.4 * p.high + LEAST_COVER_CELLS) * turn.sin());
-                x > 3.0 && y > 3.0 && x < W as f32 - 3.0 && y < H as f32 - 3.0 && { let i = at(x as usize, y as usize); g.solid(i) && g.matter(i).made != Made::Root }
-            })
-        });
-        clear.then_some(p)
+    let cover = cells_from(|i| !g.solid(i));
+    let may = |i: usize| { let (x, y) = (i % W, i / W); x > 8 && y > 8 && x < W - 8 && y < H - 40 && cover[i] > LEAST_COVER_CELLS && g.matter(i).made != Made::Root };
+    let wished = SMALLEST_POCKET_AREA * LARGEST_OVER_SMALLEST_POCKET.powf(rng.unit().powf(1.4));
+    let eaten_from = |from: usize, tries: usize| {
+        let area = (wished * SHRINKS_EACH_TIME_IT_FINDS_NO_ROOM.powf(tries as f32)).max(SMALLEST_POCKET_AREA);
+        if !may(from) || cover[from] < 0.3 * area.sqrt() { return None; }
+        ceiling_below(g, from % W, from / W + NEAREST_CEILING_CELLS)?;
+        let cells = eat(g, &may, from, area as usize);
+        if (cells.len() as f32) < 0.6 * area { return None; }
+        let p = Pocket::of(cells);
+        ceiling_below(g, p.lowest() % W, p.lowest() / W + NEAREST_CEILING_CELLS)?;
+        Some(p)
+    };
+    let anywhere = (0..TRIES_AT_A_POCKET).find_map(|tries| eaten_from(at(rng.range(12.0, W as f32 - 12.0) as usize, rng.range(12.0, H as f32 - 50.0) as usize), tries));
+    anywhere.or_else(|| {
+        let over_a_ceiling: Vec<usize> = (12..H - 50).flat_map(|y| (12..W - 12).map(move |x| at(x, y))).filter(|i| may(*i) && ceiling_below(g, i % W, i / W + NEAREST_CEILING_CELLS).is_some()).collect();
+        if over_a_ceiling.is_empty() { return None; }
+        (0..TRIES_AT_A_POCKET).find_map(|tries| eaten_from(over_a_ceiling[(rng.unit() * over_a_ceiling.len() as f32) as usize % over_a_ceiling.len()], tries))
     })
 }
 
@@ -125,13 +179,9 @@ fn creep(g: &Ground, from: (usize, usize), left_first: bool) -> Vec<(usize, usiz
     path
 }
 
-fn colour_of_the_rock_round(g: &Ground, p: &Pocket) -> [f32; 3] {
+fn colour_of_the_rock_it_ate(g: &Ground, p: &Pocket) -> [f32; 3] {
     let mut sum = [0.0f32; 3];
-    for k in 0..32 {
-        let turn = std::f32::consts::TAU * k as f32 / 32.0;
-        let tone = g.matter(at((p.x + 1.4 * p.wide * turn.cos()) as usize, (p.y + 1.4 * p.high * turn.sin()) as usize)).tone;
-        for (s, t) in sum.iter_mut().zip(tone) { *s += t / 32.0; }
-    }
+    for i in &p.cells { for (s, t) in sum.iter_mut().zip(g.matter(*i).tone) { *s += t / p.cells.len() as f32; } }
     let grey = (sum[0] + sum[1] + sum[2]) / 3.0;
     [0, 1, 2].map(|k| {
         let rich = (grey + (sum[k] - grey) * 3.6).clamp(10.0, 240.0);
@@ -155,11 +205,12 @@ impl Seep {
         let mut rng = Rng::new(g.seed ^ 0x600);
         let mut seep = Seep { fed: vec![0.0; N], ..Seep::default() };
         for _ in 0..FEWEST_POCKETS + (MORE_POCKETS * rng.unit()) as usize {
-            let Some(p) = find_pocket(g, &mut rng) else { break };
+            let Some(p) = find_pocket(g, &mut rng) else { continue };
             let sites = exits(g, &p, &mut rng);
             if sites.len() < FEWEST_EXITS { continue; }
             seep.drain(g, &p, &sites);
         }
+        seep.pools.sort_unstable_by_key(|p| p.i);
         for e in &seep.exits { for (y, share) in [(e.ceiling, 0.85), (e.floor, 1.0)] { wet_round(&mut seep.fed, (e.x, y), 5.0 + WIDEST_WETTED_CELLS * e.flow, share * (0.35 + 0.65 * e.flow)); } }
         for f in &seep.films { for q in f.path.iter().step_by(3) { wet_round(&mut seep.fed, *q, 3.0 + 9.0 * f.flow, 0.12 + 0.2 * f.flow); } }
         seep
@@ -167,9 +218,9 @@ impl Seep {
 
     fn drain(&mut self, g: &mut Ground, p: &Pocket, sites: &[usize]) {
         let mut k = ease(g);
-        let tint = colour_of_the_rock_round(g, p);
+        let tint = colour_of_the_rock_it_ate(g, p);
         let nodes: Vec<usize> = sites.iter().map(|i| node((i % W) as f32, (i / W) as f32)).collect();
-        let mouth = node(p.x, p.y + 0.5 * p.high);
+        let mouth = node((p.lowest() % W) as f32, (p.lowest() / W) as f32);
         k[mouth] = k[mouth].max(1.0);
         for n in &nodes { k[*n] = k[*n].max(0.2); }
         let used = settle(&mut k, &Ways { along: 1.5, upright: 0.7, slanting: 1.0 }, &nodes, &[Hub { at: mouth, weight: 1.0 }], GATHERS);
@@ -178,23 +229,23 @@ impl Seep {
         let places = smoothed(&used, PULLS_ON_A_SEEP, &held, |x, y| x > 3.0 && y > 3.0 && x < W as f32 - 3.0 && y < H as f32 - 3.0 && g.solid(at(x as usize, y as usize)));
         for ((a, b), f) in &used {
             let vein = Vein { a: places[a], b: places[b], flow: f / all, tint };
-            if p.holds(g.seed, vein.a.0, vein.a.1) && p.holds(g.seed, vein.b.0, vein.b.1) { continue; }
+            if p.holds(vein.a) && p.holds(vein.b) { continue; }
             for (x, y) in [vein.a, vein.b] { let i = at(x as usize, y as usize); if g.solid(i) { g.k[i] = g.k[i].max(CRACK_OPENED_BY_ALL_OF_IT * vein.flow.sqrt()); g.flux[i] = g.flux[i].max(0.02 * vein.flow); } }
             self.veins.push(vein);
         }
-        let water = |f: usize| if used.keys().any(|(a, b)| *a == f || *b == f) { p.wide * p.high / (400.0 * all) } else { 0.0 };
+        let water = |f: usize| if used.keys().any(|(a, b)| *a == f || *b == f) { p.cells.len() as f32 / (std::f32::consts::PI * 400.0 * all) } else { 0.0 };
         for (i, n) in sites.iter().zip(&nodes) {
             let flow = (water(*n).sqrt() * (0.55 + 0.9 * hash(g.seed ^ 0x603, *i as i64, 0))).min(1.0);
             if flow <= 0.0 { continue; }
             self.let_out(g, &creep(g, (i % W, i / W + 1), hash(g.seed ^ 0x605, *i as i64, 0) < 0.5), flow, tint);
         }
-        for y in (p.y - 1.5 * p.high).max(2.0) as usize..=(p.y + 1.5 * p.high) as usize { for x in (p.x - 1.5 * p.wide).max(2.0) as usize..=(p.x + 1.5 * p.wide) as usize {
-            if p.holds(g.seed, x as f32, y as f32) { let i = at(x, y); g.cell[i] = Cell::Water; g.under[i] = true; }
-        } }
-        let reach = |x: usize, y: usize, step: f32| (1..80).take_while(|d| p.holds(g.seed, x as f32, y as f32 + step * *d as f32)).count() as f32;
-        for y in (p.y - 1.5 * p.high).max(2.0) as usize..=(p.y + 1.5 * p.high) as usize { for x in (p.x - 1.5 * p.wide).max(2.0) as usize..=(p.x + 1.5 * p.wide) as usize {
-            if p.holds(g.seed, x as f32, y as f32) { self.pools.push(Wet { i: at(x, y), under_top: reach(x, y, -1.0), over_bed: reach(x, y, 1.0), tint }); }
-        } }
+        let drained = LEAST_DRAINED + DRAINED_BY_MANY_EXITS * all / (all + 5.0);
+        let waterline = p.cells[(drained * p.cells.len() as f32) as usize] / W;
+        for i in &p.cells { g.cell[*i] = if i / W < waterline { Cell::Air } else { Cell::Water }; g.under[*i] = true; }
+        let off_the_wall = cells_from(|i| !p.held[i]);
+        let deepest = (p.lowest() / W - waterline + 1) as f32;
+        self.pools.extend(p.cells.iter().filter(|i| **i / W >= waterline).map(|i| Wet { i: *i, under_line: (i / W - waterline) as f32, deepest, off_the_wall: off_the_wall[*i], tint }));
+        self.pockets.push(p.cells.len());
     }
 
     fn let_out(&mut self, g: &Ground, path: &[(usize, usize)], flow: f32, tint: [f32; 3]) {
@@ -253,6 +304,37 @@ mod tests {
                 assert!([i - W, i - 1, i + 1, i - W - 1, i - W + 1, i + W - 1, i + W + 1].iter().any(|n| g.solid(*n)), "film in open air at {x},{y} in world {}", g.seed);
             }
         }
+    }
+
+    #[test]
+    fn a_world_with_few_places_for_a_pocket_still_finds_one() {
+        for seed in [35, 38, 42, 52, 58] {
+            let g = grown(seed);
+            println!("seed {seed}: {} pockets", g.seep.pockets.len());
+            assert!(!g.seep.pockets.is_empty(), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn pockets_are_mostly_small_with_a_few_large_and_no_two_shaped_alike() {
+        let mut areas: Vec<usize> = worlds_that_drip().iter().flat_map(|g| g.seep.pockets.clone()).collect();
+        areas.sort_unstable();
+        let (middle, largest) = (areas[areas.len() / 2], areas[areas.len() - 1]);
+        println!("{} pockets, middle {middle} cells, largest {largest}", areas.len());
+        assert!(areas.len() > 20 && largest > 5 * middle, "{areas:?}");
+    }
+
+    #[test]
+    fn a_pocket_lies_in_rock_that_gives_way_more_easily_than_the_rock_beside_it() {
+        let (mut inside, mut beside) = ((0.0f64, 0usize), (0.0f64, 0usize));
+        for g in worlds_that_drip() {
+            let far = cells_from(|i| g.seep.pools.binary_search_by_key(&i, |p| p.i).is_ok());
+            for p in &g.seep.pools { inside.0 += withstands(&g, p.i) as f64; inside.1 += 1; }
+            for i in (0..N).filter(|i| far[*i] > 4.0 && far[*i] < 14.0 && g.solid(*i)) { beside.0 += withstands(&g, i) as f64; beside.1 += 1; }
+        }
+        let (inside, beside) = (inside.0 / inside.1 as f64, beside.0 / beside.1 as f64);
+        println!("withstands {inside:.3} inside, {beside:.3} beside");
+        assert!(inside < 0.85 * beside, "{inside} inside, {beside} beside");
     }
 
     #[test]

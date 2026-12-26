@@ -16,3 +16,4 @@ Traps:
 
 - `kind` strips clay and carbon from crystals and cuts iron to 0.6. At 0.1, dark metallic crystals could hardly ever form.
 - Own glow is kept for shut-in places. By day it makes every crystal look like neon.
+- What stands behind (cave walls, and what shows through water or crystal) is read from a point aside (`seen_aside` in `draw.rs`). Near an edge of the world the step aside has to shrink, or one column repeats as streaks. From open space it must never read a crystal or ice that stands in front, or the wall shows a dark copy of it.

@@ -52,16 +52,16 @@ fn has_room(new: &Standing, all: &[Standing]) -> bool {
 }
 
 pub fn young_round(g: &Ground, wind: f32, grown: &[Standing], most: usize, size_of: impl Fn(&Traits) -> f32, child: impl Fn(&Traits, &mut Rng) -> Traits) -> Vec<Standing> {
-    let mut rng = Rng::new(g.seed ^ 0x57A2D);
     let mut all = grown.to_vec();
     let mut parents: Vec<Standing> = grown.iter().filter(|p| lives_on_light(&p.traits) && in_the_open(g, p.x, p.y)).copied().collect();
     for _ in 0..GENERATIONS {
         let mut born = Vec::new();
         let mut rooted = vec![0usize; parents.len()];
-        for _ in 0..SEEDS_FROM_ONE_PARENT {
+        for round in 0..SEEDS_FROM_ONE_PARENT {
             for (k, p) in parents.iter().enumerate() {
                 if rooted[k] == MOST_YOUNG_OF_ONE_PARENT { continue; }
                 if all.len() >= grown.len() + most { return all.split_off(grown.len()); }
+                let mut rng = Rng::of_place(g.seed ^ 0x57A2D ^ (round as u64 + 1) << 20, (p.x, p.y));
                 let Some((x, y)) = where_a_seed_lands(g, wind, p, &mut rng) else { continue };
                 let age = p.age * rng.range(0.45, 0.85);
                 let mut traits = child(&p.traits, &mut rng);

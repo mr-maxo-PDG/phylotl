@@ -205,7 +205,7 @@ impl Life {
         let (lay, tick) = (&self.lay, self.tick as u64);
         let stand: Vec<(usize, f32, f32, f32)> = self.bodies.iter().enumerate().filter(|(_, b)| b.alive && b.walk.is_some()).map(|(who, b)| { let h = &b.n[b.hub as usize]; (who, h.x, h.y, 0.5 * b.trunk_long()) }).collect();
         for (who, b) in self.bodies.iter_mut().enumerate().filter(|(_, b)| b.alive && !b.dormant()) {
-            let mut rng = Rng::new(seed ^ 0x3A1C ^ tick << 24 ^ who as u64);
+            let mut rng = Rng::of_place(seed ^ 0x3A1C ^ tick << 24, b.born);
             if b.walk.is_some() { b.travel(g, lay, r, &mut rng, urges[who], &|x, y, half| stand.iter().any(|o| o.0 != who && (o.1 - x).hypot(o.2 - y) < o.3 + half)); if b.store < -6.0 { b.fall(g); } } else { b.strain(g, lay, r, &mut rng); }
         }
         self.bites(g, r);
@@ -213,8 +213,9 @@ impl Life {
 
     pub fn set_out(&mut self, g: &Ground, seed: u64, seconds: f32) {
         let lay = Lay::of(g);
-        for (who, b) in self.bodies.iter_mut().enumerate().filter(|(_, b)| b.alive && b.walk.is_some()) {
-            b.plan(g, &lay, &mut Rng::new(seed ^ 0x90A7 ^ (who as u64) << 20), seconds);
+        for b in self.bodies.iter_mut().filter(|b| b.alive && b.walk.is_some()) {
+            let mut rng = Rng::of_place(seed ^ 0x90A7, b.born);
+            b.plan(g, &lay, &mut rng, seconds);
         }
     }
 }

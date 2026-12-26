@@ -249,6 +249,7 @@ pub struct Body {
     pub hardy: f32,
 }
 
+#[derive(Clone)]
 pub struct Life { pub bodies: Vec<Body>, pub tick: u32, pub lay: Lay, pub wind: f32, pub shut: Vec<bool> }
 
 #[derive(Clone, Copy, Default)]
@@ -264,7 +265,6 @@ pub fn touching(g: &Ground, i: usize) -> bool {
 
 impl Life {
     pub fn seed(g: &Ground, seed: u64, count: usize) -> Self {
-        let mut rng = Rng::new(seed ^ 0xB0D1);
         let mut bodies: Vec<Body> = Vec::new();
         // Off the ground's own seed: the generation before is kin to this one.
         let vast = vastness(g.zoom);
@@ -275,6 +275,7 @@ impl Life {
         let tall = tall_light_lines(&lines);
         for tries in 0..count * 4000 {
             if bodies.len() >= count { break; }
+            let mut rng = Rng::new(seed ^ 0xB0D1 ^ (tries as u64 + 1) << 20);
             let (x, y) = (rng.range(8.0, W as f32 - 8.0), rng.range(8.0, H as f32 - 8.0));
             let i = cell(x, y);
             // Bare rock and ice are settled through their cracks, thinly.
@@ -303,8 +304,9 @@ impl Life {
         // Caves are settled for themselves, floor and roof, as far as there is room.
         let room = (0..N).filter(|i| g.under[*i] && g.open(*i) && !shut[*i]).count();
         let most = bodies.len() + (room / 380).min(count);
-        for _ in 0..count * 3000 {
+        for tries in 0..count * 3000 {
             if bodies.len() >= most { break; }
+            let mut rng = Rng::new(seed ^ 0xCA7E ^ (tries as u64 + 1) << 20);
             let (x, y) = (rng.range(8.0, W as f32 - 8.0), rng.range(8.0, H as f32 - 8.0));
             let i = cell(x, y);
             let free = |n: usize| g.open(n) && g.under[n] && !shut[n];
@@ -368,10 +370,10 @@ impl Life {
     /// A body with more store than it can use casts some of it off as a new body, slightly different.
     fn breed(&mut self, g: &Ground, r: &Rates, seed: u64) {
         let mut young = Vec::new();
-        for (bi, b) in self.bodies.iter_mut().enumerate().filter(|(_, b)| b.alive) {
+        for b in self.bodies.iter_mut().filter(|b| b.alive) {
             let grown = 0.15 + 0.85 * b.t.size;
             if b.dormant() || b.store < r.seed_at * grown || b.count < 8 { continue; }
-            let mut rng = Rng::new(seed ^ (self.tick as u64) << 20 ^ bi as u64);
+            let mut rng = Rng::of_place(seed ^ (self.tick as u64) << 20, b.born);
             if rng.unit() > 0.05 { continue; }
             let h = &b.n[b.hub as usize];
             let (x, y) = (h.x + rng.range(-1.0, 1.0) * r.seed_range * b.s.max(1.0).sqrt(), h.y + rng.range(-1.0, 1.0) * r.seed_range * b.s.max(1.0).sqrt());
@@ -546,7 +548,7 @@ impl Life {
             let mut c: Vec<(f32, u32)> = pull[bi].iter().enumerate().filter(|(i, p)| p.sum > 0.0 && !b.forks_near(*i as u32, r)).map(|(i, p)| (p.sum, i as u32)).collect();
             let (low, high) = c.iter().fold((f32::MAX, f32::MIN), |(l, h), (field, _)| (l.min(*field), h.max(*field)));
             let habit = b.t.habit;
-            for (field, node) in &mut c { *field = hash(seed ^ 0x6A7 ^ (bi as u64) << 24, *node as i64, self.tick as i64).max(1e-6).ln() / habit.odds(*field, low, high, b.n.len()); }
+            for (field, node) in &mut c { *field = hash(seed ^ 0x6A7 ^ crate::rng::key_of_place(b.born), *node as i64, self.tick as i64).max(1e-6).ln() / habit.odds(*field, low, high, b.n.len()); }
             c.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             for (_, ni) in c.into_iter().take(1 + (b.count as f32 / r.crew) as usize) {
                 if b.store < r.build * 2.0 + b.count as f32 * (r.upkeep * b.s.powf(-r.thrift) * 12.0 + r.keep * (1.0 - b.t.stiff).cube()) { break; }
@@ -816,13 +818,53 @@ mod tests {
     }
 
     #[test]
+    fn a_small_change_in_the_ground_moves_nothing_far_away() {
+        const PATCH_CELLS: usize = 12;
+        const FAR_CELLS: f32 = 90.0;
+        for seed in [521, 58] {
+            let make = || Ground::make(seed, &Rates::default(), crate::land::Land::born(seed), &crate::history::Canvas::make(seed));
+            let (as_it_was, mut changed) = (make(), make());
+            let before = Life::seed(&as_it_was, seed, 160);
+            let middle = before.bodies[20].born;
+            for dy in 0..PATCH_CELLS { for dx in 0..PATCH_CELLS { changed.cell[cell(middle.0 + dx as f32 - 6.0, middle.1 + dy as f32 - 6.0)] = Cell::Air; } }
+            let after = Life::seed(&changed, seed, 160);
+            let far = |l: &Life| l.bodies.iter().map(|b| b.born).filter(|b| (b.0 - middle.0).hypot(b.1 - middle.1) > FAR_CELLS).collect::<Vec<_>>();
+            let (old, new) = (far(&before), far(&after));
+            let stayed = old.iter().filter(|b| new.contains(b)).count();
+            println!("seed {seed}: {stayed} of {} far bodies stayed", old.len());
+            assert!(old.len() > 40 && stayed as f32 > 0.93 * old.len() as f32, "seed {seed}: {stayed} of {}", old.len());
+        }
+    }
+
+    #[test]
+    fn one_more_body_leaves_the_far_ones_growing_as_before() {
+        const TICKS: usize = 40;
+        const FAR_CELLS: f32 = 220.0;
+        for seed in [521, 58, 18] {
+            let grown_with = |one_more: bool| {
+                let r = Rates::default();
+                let mut g = Ground::make(seed, &r, crate::land::Land::born(seed), &crate::history::Canvas::make(seed));
+                let mut life = Life::seed(&g, seed, 160);
+                let near = life.bodies[20].born;
+                if one_more { let t = life.bodies[20].t; life.bodies.insert(0, Body::new(&g, near.0 + 7.0, near.1, t, 7.0, 0)); }
+                for _ in 0..TICKS { life.step(&mut g, &r, seed); }
+                life.bodies.iter().filter(|b| (b.born.0 - near.0).hypot(b.born.1 - near.1) > FAR_CELLS).map(|b| (b.born, b.n.len(), b.alive)).collect::<Vec<_>>()
+            };
+            let (old, new) = (grown_with(false), grown_with(true));
+            let same = old.iter().filter(|b| new.contains(b)).count();
+            println!("seed {seed}: {same} of {} far bodies grew the same", old.len());
+            assert!(old.len() > 40 && same as f32 > 0.93 * old.len() as f32, "seed {seed}: {same} of {}", old.len());
+        }
+    }
+
+    #[test]
     fn nothing_is_born_in_a_hollow_with_no_way_out() {
         for seed in [405, 473] {
             let mut c = crate::history::Canvas::make(seed);
             c.let_shut_water_out();
             let g = Ground::make(seed, &Rates::default(), crate::land::Land::born(seed), &c);
             let shut = shut_in(&g);
-            let born = Life::seed(&g, seed, 160).bodies.iter().filter(|b| { let i = cell(b.born.0, b.born.1); if g.open(i - W) { shut[i - W] } else { shut[i + W] } }).count();
+            let born = Life::seed(&g, seed, 160).bodies.iter().filter(|b| { let i = cell(b.born.0, b.born.1); let grows_down = b.n[1].y > b.born.1; if g.open(i + W) && (grows_down || !g.open(i - W)) { shut[i + W] } else { shut[i - W] } }).count();
             assert_eq!(born, 0, "seed {seed}");
         }
     }

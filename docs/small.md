@@ -23,3 +23,15 @@ Life far smaller than a person, on every surface, and the water that feeds it. C
 - **Drops** swell where a film hangs lowest, fall at the world's own gravity and splash. Films that meet make one stronger drip.
 - **`Seep::fed`** is how much a place gets: at the drip, along the film and where the drops land. It sets how damp cave rock is and how much food lies on it. Hanging sorts grow large at the ceiling and standing ones where it lands.
 - A pocket must stay closed. What opens hollows for walkers works on the canvas, before pockets are made.
+
+## Curtains and pools
+
+Damp spreads along a ceiling from everywhere a seep creeps or drips, further where more flows (`curtain.rs`, `damp_ceiling`). Strands hang where it is damp, in tufts. They are longest where it is wettest and never fill more than a set share of the room below. A strand takes part of its colour from the water that feeds it.
+
+A pocket starts at one point and eats outwards through whichever rock gives way first (`seep.rs`, `withstands`): soft and soluble rock before hard rock, along open cracks, and sideways more easily than up or down. It stops at the area it was drawn. Most areas are small and a few are large. It keeps a cover of solid rock on every side and never eats roots, so its outline follows the rock it sits in. The starting point is guessed anywhere in the view. When the guesses miss, it is drawn at random from the places that have thick rock over a dry cave ceiling.
+
+It drains a little for every exit it feeds, so fluid stands at a level line with air above. The fluid is bright at that line and darkens with depth, with the back wall showing through (`miniature.rs`, `pools`). It throws its colour on the rock around it, most strongly just above the line.
+
+## Where a living thing's random numbers come from
+
+Every attempt at placing something, and every living thing that grows, draws from numbers of its own, keyed to the attempt or to the place where it stands (`rng.rs`, `of_place`). Never key them to a position in a list, and never let many placements share one running stream: one more plant would then move everything placed after it, anywhere in the world. A crawler line takes its nest and meals from all plants in an order of luck keyed to where each plant stands (`crawl.rs`, `in_order_of_luck`), so only a luckier new plant or a lost one changes its trails. Root networks still answer to changes far off, because they settle over the whole world at once.

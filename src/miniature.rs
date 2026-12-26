@@ -85,6 +85,47 @@ pub fn sprigs(g: &Ground, glow: &[f32], sun: &[f32], push: &dyn Fn(f32) -> f32, 
     }
 }
 
+pub fn curtains(g: &Ground, glow: &[f32], sun: &[f32], push: &dyn Fn(f32) -> f32, o: &mut [C]) {
+    const CELLS_BETWEEN_LEAVES: f32 = 2.6;
+    const SHARE_OF_THE_WIND_IN_A_CAVE: f32 = 0.30;
+    const CURL_OVER_LONG: f32 = 0.045;
+    const LONGEST_THAT_SWINGS_FREELY_CELLS: f32 = 30.0;
+    const LEAST_BRIGHTNESS_OF_A_CURTAIN: f32 = 128.0;
+    const SHARE_OF_COLOUR_FROM_ITS_WATER: f32 = 0.55;
+    const SHEEN_OF_WET_LEAVES: f32 = 0.82;
+    let lifted = |c: C| { let bright = 0.30 * c[0] + 0.59 * c[1] + 0.11 * c[2]; if bright < LEAST_BRIGHTNESS_OF_A_CURTAIN { lerp(c, [205., 222., 226.], (LEAST_BRIGHTNESS_OF_A_CURTAIN - bright) / (219.0 - bright)) } else { c } };
+    for s in &g.small.strands {
+        let sort = &g.small.sorts[s.sort];
+        let stem = mul(lifted(lively(lerp(pigment(sort.form.hue), s.drinks, SHARE_OF_COLOUR_FROM_ITS_WATER))), 0.85);
+        let head = lifted(lively(lerp(pigment((sort.form.hue + 0.22 + 0.5 * sort.form.beat).fract()), s.drinks, 0.6 * SHARE_OF_COLOUR_FROM_ITS_WATER)));
+        let i = at(s.x as usize, s.y as usize);
+        let shared = (1.0 - g.shut[i]).max(SHARE_OF_THE_WIND_IN_A_CAVE);
+        let place = |down: f32| {
+            let u = down / s.long;
+            let curl = CURL_OVER_LONG * s.long * (6.0 * u + 40.0 * s.luck).sin() * u;
+            let swing = BEND_OVER_TALL * shared * push(s.x + 0.25 * down) * u * u * s.long.min(LONGEST_THAT_SWINGS_FREELY_CELLS);
+            (s.x + curl + swing, s.y + down)
+        };
+        let pieces = (s.long / CELLS_BETWEEN_LEAVES).ceil().max(2.0) as usize;
+        for k in 0..pieces {
+            let (u, v) = (k as f32 / pieces as f32, (k + 1) as f32 / pieces as f32);
+            let (a, b) = (place(u * s.long), place(v * s.long));
+            let q = around(b.0.clamp(1.0, W as f32 - 2.0), b.1.clamp(1.0, H as f32 - 2.0));
+            let (sky, lit) = (SHEEN_OF_WET_LEAVES + 0.45 * mean(glow, &q) + GLOW_IN_THE_DARK * (sort.form.glow - 0.3).max(0.0) * g.shut[i].min(1.0), mean(sun, &q));
+            let ink = lerp(stem, head, 0.75 * v * v);
+            stroke(o, a, b, (s.thick * (1.0 - 0.7 * u)).max(THINNEST_STROKE_CELLS), |up| shine(g, ink, sky * (0.85 + 0.25 * up), lit * (0.35 + 0.65 * up.max(0.0))));
+            let leaf = shine(g, lerp(ink, head, 0.4), sky, lit * 0.8);
+            let size = (0.5 + 0.08 * s.long.sqrt()) * (1.15 - 0.7 * v);
+            let side = if (k + (s.luck * 97.0) as usize) % 2 == 0 { 0.55 } else { 2.59 };
+            match sort.tip {
+                Tip::Bare => {}
+                Tip::Bead | Tip::Cap => dot(o, b.0, b.1, 0.8 * size, |x, y, c| { let d = (x - b.0).hypot(y - b.1) / (0.8 * size); (d < 1.0).then(|| lerp(c, mul(leaf, 1.25 - 0.6 * d), 0.92)) }),
+                Tip::Blade | Tip::Star => blade(o, b, side, 3.0 * size, 1.3 * size, sort.form.cut, |u, v| mul(leaf, 1.05 - 0.25 * u + if v.abs() < 0.16 { 0.18 } else { -0.1 * v })),
+            }
+        }
+    }
+}
+
 pub fn leaves(g: &Ground, glow: &[f32], sun: &[f32], push: &dyn Fn(f32) -> f32, o: &mut [C]) {
     for (n, Foliage { leaf, twigs }) in g.small.foliage.iter().enumerate() {
         let f = g.land.leaf();
@@ -159,20 +200,49 @@ fn stains(g: &Ground, glow: &[f32], o: &mut [C]) {
 
 fn pools(g: &Ground, glow: &[f32], o: &mut [C]) {
     const DOTS: usize = crate::draw::S;
-    const WET_EDGE: C = [214., 226., 228.];
+    const WET_EDGE: C = [226., 238., 240.];
+    const LIGHT_THROWN_ON_THE_ROCK: f32 = 1.5;
+    const THROWN_UP_FROM_THE_SURFACE: f32 = 3.0;
+    const REACH_OF_THAT_LIGHT_CELLS: usize = 6;
+    const SURFACE_SEEN_FROM_ABOVE_CELLS: f32 = 1.6;
+    if g.seep.pools.is_empty() { return; }
+    let rich = |c: C| { let grey = (c[0] + c[1] + c[2]) / 3.0; c.map(|v| (grey + 1.5 * (v - grey)).clamp(8.0, 230.0)) };
+    let mut thrown = [vec![0.0f32; W * H], vec![0.0f32; W * H], vec![0.0f32; W * H]];
+    let mut fluid = vec![false; W * H];
+    for p in &g.seep.pools {
+        fluid[p.i] = true;
+        let much = (-p.under_line / 7.0).exp();
+        for k in 0..3 { thrown[k][p.i] = much * rich(p.tint)[k]; }
+        if p.under_line < 1.0 { for up in 1..=2 { for k in 0..3 { thrown[k][p.i - up * W] = THROWN_UP_FROM_THE_SURFACE * rich(p.tint)[k]; } } }
+    }
+    let thrown = thrown.map(|v| crate::history::blur(&v, W, H, REACH_OF_THAT_LIGHT_CELLS));
+    for py in 0..H * DOTS { for px in 0..W * DOTS {
+        let i = at(px / DOTS, py / DOTS);
+        if fluid[i] || thrown.iter().all(|v| v[i] < 0.5) { continue; }
+        let q = around((px as f32 + 0.5) / DOTS as f32, (py as f32 + 0.5) / DOTS as f32);
+        let c = &mut o[py * W * DOTS + px];
+        *c = [0, 1, 2].map(|k| c[k] + LIGHT_THROWN_ON_THE_ROCK * mean(&thrown[k], &q) * (0.50 + 0.50 * c[k] / 160.0));
+    } }
     for p in &g.seep.pools {
         let (x, y) = (p.i % W, p.i / W);
-        let l = 0.58 + 0.62 * glow[p.i];
-        let bed = g.matter((p.i + (p.over_bed as usize + 2) * W).min(W * H - 1)).tone;
+        let l = 0.62 + 0.55 * glow[p.i];
+        let behind = g.matter(p.i).tone;
+        let clear_cells = 2.5 + 0.30 * p.deepest;
         for k in 0..DOTS * DOTS {
             let (sx, sy) = ((k % DOTS) as f32 / DOTS as f32, (k / DOTS) as f32 / DOTS as f32);
             let (fx, fy) = (x as f32 + sx, y as f32 + sy);
-            let deep = (p.under_top + sy + 3.0 * (noise(g.seed ^ 0x614, fx / 13.0, fy / 5.0) - 0.5)).max(0.0);
-            let band = 1.0 + 0.10 * f32::from((deep / 3.4) as i32 % 2 == 0);
-            let water = mul(lerp(mul(p.tint, 1.18), mul(p.tint, 0.34), 1.0 - (-deep / 12.0).exp()), band);
-            let silt = (1.0 - (p.over_bed + 1.0 - sy) / (1.2 + 3.4 * noise(g.seed ^ 0x615, fx / 7.0, 0.0))).clamp(0.0, 1.0);
-            let skin = if p.under_top < 1.0 { 0.35 } else { 0.0 };
-            o[(y * DOTS + k / DOTS) * W * DOTS + x * DOTS + k % DOTS] = mul(lerp(lerp(water, mul(bed, 0.72), (2.0 * silt).min(0.9)), WET_EDGE, skin), l);
+            let deep = p.under_line + sy;
+            let lit = (-(deep + 2.2 * (noise(g.seed ^ 0x614, fx / 9.0, fy / 4.0) - 0.5)).max(0.0) / clear_cells).exp();
+            let shaft = (noise(g.seed ^ 0x617, (fx + 0.35 * fy) / 2.6, 0.0) - 0.45).max(0.0) * lit;
+            let water = lerp(mul(p.tint, 0.20), mul(rich(p.tint), 1.55), (lit + 0.8 * shaft).min(1.0));
+            let bumps = 0.55 + 0.9 * noise(g.seed ^ 0x618, fx / 3.4, fy / 2.2);
+            let wall = [0, 1, 2].map(|c| behind[c] * bumps * (0.10 + 1.0 * rich(p.tint)[c] / 150.0) * (0.22 + 1.0 * lit));
+            let close_to_the_wall = (-(p.off_the_wall - 0.5).max(0.0) / 2.4).exp();
+            let c = lerp(water, wall, 0.22 + 0.33 * close_to_the_wall);
+            let c = mul(c, 1.0 - 0.45 * (-(p.off_the_wall - 0.5).max(0.0) / 0.9).exp() * (1.0 - lit));
+            let open_above = g.cell[p.i - W] == crate::ground::Cell::Air || p.under_line > 0.0;
+            let c = if !open_above { c } else if deep < 0.4 { lerp(c, WET_EDGE, 0.85) } else if deep < SURFACE_SEEN_FROM_ABOVE_CELLS { lerp(c, mul(lerp(p.tint, WET_EDGE, 0.35), 1.15), 0.60) } else { c };
+            o[(y * DOTS + k / DOTS) * W * DOTS + x * DOTS + k % DOTS] = mul(c, l);
         }
     }
 }

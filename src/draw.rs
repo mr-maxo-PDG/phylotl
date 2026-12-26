@@ -124,6 +124,20 @@ fn pebble(seed: u64, x: f32, y: f32) -> (f32, (f32, f32), f32) {
     best
 }
 
+fn aside(along: f32, off: f32, end: usize) -> f32 {
+    const EASED_PER_CELL: f32 = 0.25;
+    let room = if off > 0.0 { end as f32 - 3.0 - along } else { along - 2.0 };
+    along + off.signum() * off.abs().min(EASED_PER_CELL * room.max(0.0))
+}
+
+fn seen_aside(g: &Ground, (x, y): (f32, f32), (dx, dy): (f32, f32)) -> (f32, f32) {
+    let there = (aside(x, dx, W), aside(y, dy, H));
+    let stands_in_front = |(x, y): (f32, f32)| around(x + 0.5, y + 0.5).into_iter().chain(around(x - 0.5, y - 0.5)).any(|(i, _)| g.solid(i) && matches!(g.matter(i).made, Made::Crystal | Made::Frozen));
+    if stands_in_front(there) && g.open(at((x as usize).min(W - 1), (y as usize).min(H - 1))) { (x, y) } else { there }
+}
+
+fn face_aside(g: &Ground, from: (f32, f32), off: (f32, f32)) -> Face { let (x, y) = seen_aside(g, from, off); face(g, x, y) }
+
 /// The cut face at any point: what the matter is mixed from colours it, how it was made gives it grain.
 fn face(g: &Ground, x: f32, y: f32) -> Face {
     let (x, y) = (x.clamp(1.0, W as f32 - 2.01), y.clamp(1.0, H as f32 - 2.01));
@@ -424,7 +438,7 @@ fn crystal(g: &Ground, (x, y): (f32, f32), near: usize, q: &[(usize, f32); 4], b
     let lens = (m.glass.bends_light - 1.0) / 0.54;
     let shift = lens * if upper { 9.0 } else if lower { -13.0 } else { 4.0 };
     let beyond = |shift: f32| if shut > 0.5 {
-        shine(g, mul(face(g, x + shift * 1.6, y + 11.0).tone, 0.9), 0.35 + 0.65 * glow, 0.1)
+        shine(g, mul(face_aside(g, (x, y), (shift * 1.6, 11.0)).tone, 0.9), 0.35 + 0.65 * glow, 0.1)
     } else {
         mul(sky(g, x + shift * 2.0, y - 10.0 + 0.4 * along), 0.72 + 0.4 * glow)
     };
@@ -546,7 +560,7 @@ pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) 
             // Land under water goes under in it, a slice at a time.
             let shelf = |k: f32| { let e = 26.0 * k * (fbm(g.seed ^ 86, x / (70.0 / k) + 9.0 * k, k) - 0.35); y - H as f32 * 0.5 + e > 60.0 / k };
             let far = if shelf(1.0) { mul(far, 0.82) } else if shelf(1.7) { mul(far, 0.91) } else { far };
-            let wall = lerp(mul(face(g, x + 3.0, y - 2.0).tone, 0.75), mul(pale, 0.7), 0.35 + 0.25 * sink);
+            let wall = lerp(mul(face_aside(g, (x, y), (3.0, -2.0)).tone, 0.75), mul(pale, 0.7), 0.35 + 0.25 * sink);
             let ray = (noise(g.seed ^ 89, (x + y * 0.42) / 7.5, y / 240.0) - 0.52).max(0.0) * (1.0 - shut) * (-up / 46.0).exp();
             let mote = hash(g.seed ^ 96, (x * 1.4) as i64, (y * 1.4) as i64) > 0.9965;
             let c = g.day.tint(lerp(far, wall, shut));
@@ -558,7 +572,7 @@ pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) 
             o[p] = if top && y.fract() < 0.22 + 0.3 * skin { lerp(c, lerp(sky(g, x, 70.0), [236., 240., 232.], 0.35), (0.35 + 0.5 * l) * (0.4 + 0.8 * skin)) } else if up < 5.0 { lerp(c, pale, 0.30 * (1.0 - up / 5.0) * l) } else { c };
         } else if shut_in(g, &q, x, y) {
             // The wall behind a cave is the same beds one slice back, in the cave's own shade.
-            let f = face(g, x + 7.0, y - 3.0);
+            let f = face_aside(g, (x, y), (7.0, -3.0));
             let shut = mean(&bulk, &around(x, y - 1.5));
             let k = (0.34 + 0.62 * l) * (1.0 - 0.24 * shut) * (1.0 + f.relief * 0.9);
             o[p] = lerp(shine(g, f.tone, k * 1.05, 0.10 * k + 0.5 * mean(&warm, &q)), mul([46., 60., 82.], 0.30 + 0.8 * l), 0.36);
@@ -576,6 +590,7 @@ pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) 
     floating_ice(g, &glow, &sun, &mut o);
     let dry = o.clone();
     crate::miniature::sprigs(g, &glow, &sun, push, &mut o);
+    crate::miniature::curtains(g, &glow, &sun, push, &mut o);
     crate::miniature::leaves(g, &glow, &sun, push, &mut o);
     for (bi, b) in life.bodies.iter().enumerate().filter(|(_, b)| b.alive) {
         fringe(&WORLD, g, b, bi, &glow, &sun, &hard, &mut o, true);
@@ -1545,4 +1560,26 @@ pub fn png(px: &[[u8; 3]], w: usize, h: usize, s: usize) -> Vec<u8> {
     chunk(b"IDAT", &z);
     chunk(b"IEND", &[]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_stands_behind_runs_on_to_every_edge() {
+        for (off, end) in [(7.0, W), (3.0, W), (-21.0, W), (-3.0, H), (11.0, H)] {
+            let shown: Vec<f32> = (4..4 * end - 12).map(|k| aside(0.25 * k as f32, off, end).clamp(1.0, end as f32 - 2.01)).collect();
+            assert!(shown.windows(2).all(|two| two[1] - two[0] > 0.1), "{off} cells aside, {end} cells long");
+        }
+    }
+
+    #[test]
+    fn crystal_and_ice_leave_no_copy_of_themselves_on_the_wall_behind() {
+        let crystal = |g: &Ground, i: usize| g.solid(i) && matches!(g.matter(i).made, Made::Crystal | Made::Frozen);
+        let g = (1..40).map(|seed| Ground::make(seed, &crate::law::Rates::default(), crate::land::Land::born(seed), &crate::history::Canvas::make(seed))).find(|g| (0..N).filter(|i| crystal(g, *i) && g.under[*i - 9]).count() > 400).expect("a cave with crystals or ice");
+        let copies = |look: &dyn Fn(f32, f32) -> (f32, f32)| (0..N).filter(|i| g.open(*i)).filter(|i| { let (x, y) = look((i % W) as f32 + 0.5, (i / W) as f32 + 0.5); crystal(&g, at((x as usize).min(W - 1), (y as usize).min(H - 1))) }).count();
+        assert!(copies(&|x, y| (aside(x, 7.0, W), aside(y, -3.0, H))) > 100);
+        assert_eq!(copies(&|x, y| seen_aside(&g, (x, y), (7.0, -3.0))), 0);
+    }
 }

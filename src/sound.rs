@@ -1088,6 +1088,7 @@ mod tests {
         g.water.iter_mut().for_each(|w| *w = 0.0);
         g.flux.iter_mut().for_each(|w| *w = 0.0);
         g.fall.clear();
+        g.seep.exits.clear();
         let (b, _, _) = hear(&g, &life, None, WAVES, Some(at));
         for k in [WAVES, FALLS, DRIPS] { assert!(b[k] == 0.0, "{} without water: {}", STEMS[k], b[k]); }
     }

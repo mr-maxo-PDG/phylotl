@@ -1,4 +1,5 @@
 use crate::body::Form;
+use crate::curtain::Strand;
 use crate::ground::{at, Cell, Ground, H, W};
 use crate::growth::{grow, Habit, Link};
 use crate::history::Made;
@@ -110,7 +111,7 @@ impl Leaf {
 }
 
 #[derive(Clone, Default)]
-pub struct Small { pub sorts: Vec<Sort>, pub shapes: Vec<Vec<Shape>>, pub sprigs: Vec<Sprig>, pub foliage: Vec<Foliage> }
+pub struct Small { pub sorts: Vec<Sort>, pub shapes: Vec<Vec<Shape>>, pub sprigs: Vec<Sprig>, pub foliage: Vec<Foliage>, pub strands: Vec<Strand> }
 
 pub fn off_the_surface(g: &Ground, x: f32, y: f32, reach: i32) -> (f32, f32) {
     let (mut nx, mut ny) = (0.0f32, 0.0f32);
@@ -152,7 +153,7 @@ fn spread(seed: u64, sorts: &[Sort], spots: &[Spot]) -> Vec<(usize, f32)> {
     }).collect();
     let uneven = |k: usize, s: &Spot| 0.35 + 1.3 * fbm(seed ^ 0x511 ^ (k as u64) << 8, s.x / 34.0, s.y / 34.0);
     let food: Vec<f32> = spots.iter().flat_map(|s| sorts.iter().enumerate().map(move |(k, t)| t.food(s) * uneven(k, s))).collect();
-    let mut k: Vec<f32> = (0..food.len()).map(|i| food[i] * hash(seed ^ 0x512, i as i64, 0).sq().cube()).collect();
+    let mut k: Vec<f32> = (0..food.len()).map(|i| food[i] * hash(seed ^ 0x512, (spots[i / many].block * many + i % many) as i64, 0).sq().cube()).collect();
     for _ in 0..ROUNDS_OF_SPREADING {
         let was = k.clone();
         for (n, near) in beside.iter().enumerate() {
@@ -180,18 +181,22 @@ fn shape(sort: &Sort, times: usize, rng: &mut Rng) -> Shape {
     Shape { links, tips }
 }
 
+pub fn suited(g: &Ground, sorts: &[Sort], x: f32, hanging: bool) -> Option<usize> {
+    let suits = |s: &Sort| (s.rock.max(s.soil) + 0.3 * s.wet) * (1.3 - s.light) * if s.hangs == hanging { 1.0 } else { 0.4 } * (0.5 + hash(g.seed ^ 0x513, (s.form.hue * 1e4) as i64, (x / 60.0) as i64));
+    sorts.iter().enumerate().map(|(k, s)| (k, suits(s))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(k, _)| k)
+}
+
 fn fed_by(g: &Ground, e: &Exit, sorts: &[Sort], rng: &mut Rng, sprigs: &mut Vec<Sprig>) {
     for (row, down) in [(e.ceiling, 1.0f32), (e.floor, -1.0)] {
         let i = at(e.x as usize, (row - f32::from(down > 0.0)) as usize);
         if !g.solid(i) || matches!(g.matter(i).made, Made::Frozen | Made::Crystal) { continue; }
-        let suits = |s: &Sort| (s.rock.max(s.soil) + 0.3 * s.wet) * (1.3 - s.light) * if s.hangs == (down > 0.0) { 1.0 } else { 0.4 } * (0.5 + hash(g.seed ^ 0x513, (s.form.hue * 1e4) as i64, (e.x / 60.0) as i64));
-        let Some((sort, _)) = sorts.iter().enumerate().map(|(k, s)| (k, suits(s))).max_by(|a, b| a.1.total_cmp(&b.1)) else { continue };
+        let Some(sort) = suited(g, sorts, e.x, down > 0.0) else { continue };
         for _ in 0..3 + (9.0 * e.flow) as usize {
             let off = (6.0 + 22.0 * e.flow) * (rng.unit() - rng.unit());
             let x = (e.x + off).clamp(3.0, W as f32 - 4.0);
             let Some(y) = (-12..=12i32).map(|d| row as i32 + d).find(|y| { let (y, on) = (*y, *y - down as i32); y > 2 && on > 2 && y < H as i32 - 3 && on < H as i32 - 3 && g.open(at(x as usize, y as usize)) && g.solid(at(x as usize, on as usize)) }) else { continue };
             let near = 1.0 - (off / (6.0 + 22.0 * e.flow)).abs();
-            let tall = (LARGEST_FED_BY_A_SEEP_CELLS * e.flow * near * rng.range(0.35, 1.0)).min(SHARE_OF_A_FALL_A_GROWTH_MAY_FILL * (e.floor - e.ceiling));
+            let tall = (LARGEST_FED_BY_A_SEEP_CELLS * e.flow.sqrt() * near * rng.range(0.35, 1.0)).min(SHARE_OF_A_FALL_A_GROWTH_MAY_FILL * (e.floor - e.ceiling));
             if tall < 1.5 { continue; }
             sprigs.push(Sprig { x, y: (y - down as i32) as f32 + 0.5, up: (0.0, down), tall, sort, shape: SHAPES_PER_SORT + (rng.unit() * LARGE_SHAPES_PER_SORT as f32) as usize % LARGE_SHAPES_PER_SORT, face: false });
         }
@@ -207,6 +212,7 @@ impl Small {
         let held = spread(g.seed, &sorts, &spots);
         let mut sprigs = vec![];
         for (s, (sort, k)) in spots.iter().zip(&held).filter(|(_, (_, k))| *k > WEAKEST_THAT_STANDS) {
+            let mut rng = Rng::of_place(g.seed ^ 0x511 ^ (s.face as u64) << 40 ^ ((s.up.1 > 0.0) as u64) << 41, (s.x, s.y));
             let t = &sorts[*sort];
             let apart = t.tall_cells * t.close;
             let room = if s.face { (BLOCK_CELLS as f32 / apart).sq() } else { BLOCK_CELLS as f32 / apart };
@@ -222,13 +228,14 @@ impl Small {
             }
         }
         let kept = MOST_SPRIGS as f32 / sprigs.len().max(1) as f32;
-        if kept < 1.0 { sprigs.retain(|_| rng.unit() < kept); }
-        for e in &g.seep.exits { fed_by(g, e, &sorts, &mut rng, &mut sprigs); }
+        if kept < 1.0 { sprigs.retain(|s| Rng::of_place(g.seed ^ 0x514, (s.x, s.y)).unit() < kept); }
+        for e in &g.seep.exits { fed_by(g, e, &sorts, &mut Rng::of_place(g.seed ^ 0x515, (e.x, e.ceiling)), &mut sprigs); }
         sprigs.sort_by(|a, b| b.tall.total_cmp(&a.tall));
         let seen = |t: &Twig| Twig { x: t.x - x0 as f32, y: t.y - y0 as f32, ..*t };
         let inside = |t: &Twig| t.x > -20.0 && t.y > -20.0 && t.x < W as f32 + 20.0 && t.y < H as f32 + 20.0;
         let foliage = foliage.iter().map(|f| Foliage { leaf: f.leaf, twigs: f.twigs.iter().map(seen).filter(inside).collect() }).collect();
-        Small { sorts, shapes, sprigs, foliage }
+        let strands = crate::curtain::hang(g, &sorts);
+        Small { sorts, shapes, sprigs, foliage, strands }
     }
 
     pub fn tell(&self) -> String {

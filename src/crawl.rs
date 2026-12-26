@@ -1,7 +1,7 @@
 use crate::ground::{at, Cell, Ground, H, W};
 use crate::history::{Made, CW};
 use crate::rng::{fbm, hash, Rng};
-use crate::small::{off_the_surface, Small};
+use crate::small::{off_the_surface, Small, Sprig};
 use crate::traffic::{cell, node, settle, smoothed, way_from, Hub, Ways, GN};
 use std::collections::BTreeMap;
 
@@ -67,18 +67,24 @@ fn evened(steps: Vec<Step>) -> Vec<Step> {
     (0..steps.len()).map(|k| Step { x: mean(k, |s| s.x), y: mean(k, |s| s.y), up: (mean(k, |s| s.up.0), mean(k, |s| s.up.1)) }).collect()
 }
 
-fn trails(g: &Ground, small: &Small, seed: u64, rng: &mut Rng) -> Vec<Trail> {
+fn in_order_of_luck(small: &Small, seed: u64) -> Vec<Sprig> {
+    let mut drawn: Vec<([f32; 4], Sprig)> = small.sprigs.iter().map(|s| { let mut rng = Rng::of_place(seed, (s.x, s.y)); ([rng.unit(), rng.unit(), s.x, s.y], *s) }).collect();
+    drawn.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("numbers"));
+    drawn.into_iter().map(|(_, s)| s).collect()
+}
+
+fn trails(g: &Ground, small: &Small, seed: u64) -> Vec<Trail> {
+    let mut rng = Rng::new(seed ^ 0x522);
     let mut ease = footing(g, seed);
     let on_foot = |x: f32, y: f32| x > 5.0 && y > 5.0 && x < W as f32 - 6.0 && y < H as f32 - 6.0;
     let near_footing = |ease: &[f32], x: f32, y: f32| (0..25i32).map(|k| (x + (k % 5 - 2) as f32 * 2.0, y + (k / 5 - 2) as f32 * 2.0)).filter(|(a, b)| on_foot(*a, *b)).map(|(a, b)| node(a, b)).find(|n| ease[*n] > 0.0);
-    let pick = |rng: &mut Rng| small.sprigs[(rng.unit() * small.sprigs.len() as f32) as usize % small.sprigs.len()];
-    let nest = pick(rng);
+    let by_luck = in_order_of_luck(small, seed ^ 0x521);
+    let nest = by_luck[0];
     let Some(hub) = near_footing(&ease, nest.x, nest.y) else { return vec![] };
     let many = 8 + (20.0 * rng.unit()) as usize;
     let mut hues = BTreeMap::new();
-    for _ in 0..many * 30 {
+    for s in by_luck.iter().skip(1).take(many * 30) {
         if hues.len() >= many { break; }
-        let s = pick(rng);
         let far = (s.x - nest.x).hypot(s.y - nest.y);
         if !(NEAREST_MEAL_CELLS..FARTHEST_MEAL_CELLS).contains(&far) { continue; }
         if let Some(n) = near_footing(&ease, s.x, s.y).filter(|n| *n != hub) { hues.insert(n, small.sorts[s.sort].form.hue); }
@@ -110,10 +116,11 @@ impl Crawl {
         if small.sprigs.is_empty() { return Crawl::default(); }
         let many = 1 + (MOST_LINES * rng.unit()) as usize;
         let lines = (0..many).filter_map(|k| {
+            let mut rng = Rng::new(g.seed ^ 0x520 ^ (k as u64 + 1) << 32);
             let long_cells = SHORTEST_CELLS * LONGEST_OVER_SHORTEST.powf(rng.unit());
             let pairs = if rng.unit() < 0.7 { 2 + (3.0 * rng.unit()) as usize } else { 6 + (14.0 * rng.unit()) as usize };
             let line = Line { long_cells, parts: if pairs > 5 { pairs } else { 2 + (2.0 * rng.unit()) as usize }, pairs, slim: rng.range(0.10, 0.24), hue: rng.unit(), apart_over_long: rng.range(1.5, 6.0), trails: vec![] };
-            let trails = (0..TRIES_AT_A_NEST).map(|t| trails(g, small, g.seed ^ ((k * 16 + t) as u64) << 40, &mut rng)).find(|t| t.len() >= FEWEST_MEALS)?;
+            let trails = (0..TRIES_AT_A_NEST).map(|t| trails(g, small, g.seed ^ ((k * 16 + t) as u64) << 40)).find(|t| t.len() >= FEWEST_MEALS)?;
             Some(Line { trails, ..line })
         }).collect();
         Crawl { lines }
@@ -182,6 +189,25 @@ mod tests {
         let (first, last) = (places(0.0), places(6.0));
         let lost = first.iter().filter(|p| !last.iter().any(|q| (p.0 - q.0).hypot(p.1 - q.1) < 0.7)).count();
         assert!(first.len() > 20 && 50 * lost <= first.len(), "{lost} of {} jump", first.len());
+    }
+
+    #[test]
+    fn a_new_plant_by_a_pool_leaves_trails_their_nest_and_meals() {
+        let (mut all, mut kept) = (0, 0);
+        for seed in [521, 42, 405, 57, 473, 811, 833, 541, 36, 25] {
+            let g = grown(seed);
+            let Some(pool) = g.seep.exits.first() else { continue };
+            let nearest = g.small.sprigs.iter().min_by(|a, b| (a.x - pool.x).hypot(a.y - pool.ceiling).total_cmp(&(b.x - pool.x).hypot(b.y - pool.ceiling))).expect("a plant");
+            let mut one_more = g.small.clone();
+            one_more.sprigs.insert(0, crate::small::Sprig { x: nearest.x + 1.3, ..*nearest });
+            let ends = |small: &Small| Crawl::settle(&g, small).lines.iter().flat_map(|l| &l.trails).map(|t| (t.steps[0], t.steps[t.steps.len() - 1])).collect::<Vec<_>>();
+            let (old, new) = (ends(&g.small), ends(&one_more));
+            let same = |a: &Step, b: &Step| (a.x - b.x).hypot(a.y - b.y) < 8.0;
+            all += old.len();
+            kept += old.iter().filter(|(nest, meal)| new.iter().any(|(n, m)| same(nest, n) && same(meal, m))).count();
+        }
+        println!("{kept} of {all} trails keep their nest and meal");
+        assert!(all > 60 && kept * 10 >= all * 9, "{kept} of {all}");
     }
 
     #[test]
