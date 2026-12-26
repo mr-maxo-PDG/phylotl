@@ -2,6 +2,8 @@
 
 # Phylotl
 
+> **This repository is a mirror.** All development happens in Petri Dish Games' internal repository, which runs on [Nucleus](https://github.com/mr-maxo-PDG/nucleus).
+
 Phylotl is a Rust library that grows whole worlds. Most of what grows in them follows one rule: **flow builds structure, and structure changes flow.**
 
 Give it a seed. It lays down rock, opens caves, grows plants, networks and animals, and runs a year of weather over them. You can step the world forward, read everything in it, and draw it at any moment. It has no lists of species, biomes or tree types.
