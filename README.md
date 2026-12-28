@@ -26,6 +26,7 @@ It has no dependencies and runs on the CPU. There is also a command line program
 - Every world is 1080 by 630 cells for now.
 - It draws pictures one at a time. It does not draw live in a window yet.
 - It cannot load a world description from a file yet.
+- This is not intended to be used by itself. You will have to wire it in to your own engines for whatever purpose you need.
 
 ## Use it as a library
 
