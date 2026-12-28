@@ -84,7 +84,11 @@ struct Site { x: f32, y: f32, from: usize, heading: f32, bears: f32 }
 
 struct Way { x: f32, y: f32, from: usize, turn: f32, pull: f32, field: f32 }
 
-fn field_of(x: f32, y: f32, site: &Site, step: f32) -> f32 { ((x - site.x).hypot(y - site.y) / step).max(0.5).ln() }
+#[inline]
+fn field_of(x: f32, y: f32, site: &Site, step: f32) -> f32 {
+    let (dx, dy) = (x - site.x, y - site.y);
+    ((dx * dx + dy * dy).sqrt() / step).max(0.5).ln()
+}
 
 pub fn grow(from: (f32, f32), habit: &Habit, most: usize, zoom: f32, enters: impl Fn(f32, f32) -> bool, rng: &mut Rng) -> Vec<Link> {
     grow_drawn(from, habit, most, zoom, enters, |_, _| 1.0, rng)
@@ -92,35 +96,45 @@ pub fn grow(from: (f32, f32), habit: &Habit, most: usize, zoom: f32, enters: imp
 
 pub fn grow_drawn(from: (f32, f32), habit: &Habit, most: usize, zoom: f32, enters: impl Fn(f32, f32) -> bool, draws: impl Fn(f32, f32) -> f32, rng: &mut Rng) -> Vec<Link> {
     let step = habit.step_cells * zoom;
+    let min_d2 = (0.75 * step) * (0.75 * step);
+    let join_d2 = (1.25 * step) * (1.25 * step);
     let any = rng.range(0.0, TAU);
     let axis = if habit.plumb { DOWN } else { any };
     let mut sites = vec![Site { x: from.0, y: from.1, from: 0, heading: axis, bears: 1.0 }];
     let mut ways: Vec<Way> = vec![];
     let mut joined: Vec<(usize, usize)> = vec![];
     let mut newest = 0;
+    let mut odds: Vec<f32> = Vec::new();
     while sites.len() < most {
         let first = rng.range(0.0, TAU);
         for k in 0..WAYS_FROM_EACH_SITE {
             let s = &sites[newest];
             let turn = first + TAU * k as f32 / WAYS_FROM_EACH_SITE as f32;
             let (x, y) = (s.x + step * turn.cos(), s.y + step * turn.sin());
-            if !enters(x, y) || sites.iter().enumerate().any(|(i, o)| i != newest && (o.x - x).hypot(o.y - y) < 0.75 * step) { continue; }
+            if !enters(x, y) || sites.iter().enumerate().any(|(i, o)| i != newest && { let (dx, dy) = (o.x - x, o.y - y); dx * dx + dy * dy < min_d2 }) { continue; }
             let pull = if newest == 0 { Habit { stiff: 0.0, ..*habit }.pull(turn, 0.0, axis) } else { habit.pull(turn, s.heading, axis) };
-            ways.push(Way { x, y, from: newest, turn, pull: pull * draws(x, y), field: sites.iter().map(|o| field_of(x, y, o, step)).sum() });
+            let field: f32 = sites.iter().map(|o| field_of(x, y, o, step)).sum();
+            ways.push(Way { x, y, from: newest, turn, pull: pull * draws(x, y), field });
         }
         if ways.is_empty() { break; }
         let (low, high) = ways.iter().fold((f32::MAX, f32::MIN), |(l, h), w| (l.min(w.field), h.max(w.field)));
-        let odds: Vec<f32> = ways.iter().map(|w| w.pull * habit.odds(w.field, low, high, sites.len())).collect();
-        let mut left = rng.unit() * odds.iter().sum::<f32>();
+        odds.clear();
+        let mut total = 0.0f32;
+        for w in &ways {
+            let o = w.pull * habit.odds(w.field, low, high, sites.len());
+            odds.push(o);
+            total += o;
+        }
+        let mut left = rng.unit() * total;
         let taken = odds.iter().position(|o| { left -= o; left <= 0.0 }).unwrap_or(ways.len() - 1);
         let w = ways.swap_remove(taken);
         newest = sites.len();
         sites.push(Site { x: w.x, y: w.y, from: w.from, heading: w.turn, bears: 1.0 });
         if habit.joins {
-            let met = (0..newest).find(|i| *i != w.from && sites[*i].from != w.from && (sites[*i].x - w.x).hypot(sites[*i].y - w.y) < 1.25 * step);
+            let met = (0..newest).find(|i| *i != w.from && sites[*i].from != w.from && { let (dx, dy) = (sites[*i].x - w.x, sites[*i].y - w.y); dx * dx + dy * dy < join_d2 });
             if let Some(met) = met.filter(|i| newest - i > 6) { joined.push((newest, met)); }
         }
-        ways.retain(|o| (o.x - w.x).hypot(o.y - w.y) >= 0.75 * step);
+        ways.retain(|o| { let (dx, dy) = (o.x - w.x, o.y - w.y); dx * dx + dy * dy >= min_d2 });
         let site = &sites[newest];
         for o in &mut ways { o.field += field_of(o.x, o.y, site, step); }
     }

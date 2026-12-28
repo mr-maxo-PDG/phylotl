@@ -210,12 +210,18 @@ pub struct Node {
     pub limb: bool, pub far: bool,
     pub back: f32, pub belly: f32,
     pub up: (f32, f32),
+    pub grew: Option<Rest>,
 }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Rest { pub x: f32, pub y: f32, pub r: f32, pub mirrored: bool }
 
 impl Node {
     pub fn new(x: f32, y: f32, link: Vec<u32>, dir: (f32, f32), run: f32, air: bool, s: f32) -> Self {
-        Node { x, y, link, way: 0.0, k: 0.05, flux: 0.0, r: 0.5 * s, dir, run, light: 0.0, water: 0.0, dead: 0.0, fringe: 0.0, fat: 0.0, debt: 0.0, age: 0.0, alive: true, air, inner: Inside::default(), s, limb: false, far: false, back: 1.0, belly: 1.0, up: (0.0, -1.0) }
+        Node { x, y, link, way: 0.0, k: 0.05, flux: 0.0, r: 0.5 * s, dir, run, light: 0.0, water: 0.0, dead: 0.0, fringe: 0.0, fat: 0.0, debt: 0.0, age: 0.0, alive: true, air, inner: Inside::default(), s, limb: false, far: false, back: 1.0, belly: 1.0, up: (0.0, -1.0), grew: None }
     }
+
+    pub fn rest(&self) -> Rest { self.grew.unwrap_or(Rest { x: self.x, y: self.y, r: self.r, mirrored: false }) }
 }
 
 #[derive(Clone)]
@@ -246,6 +252,7 @@ pub struct Body {
     pub flesh_eaten: f32,
     pub eaten_by: Option<usize>,
     pub vigour: f32,
+    pub patience: f32,
     pub hardy: f32,
 }
 
@@ -398,9 +405,15 @@ impl Life {
 
     fn shine(&self, g: &mut Ground) {
         let mut lamp = vec![0.0f32; N];
+        let mut any = false;
         for b in self.bodies.iter().filter(|b| b.alive && b.t.form.glow > 0.5) {
-            for n in b.n.iter().filter(|n| n.alive && n.air) { let i = cell(n.x, n.y); lamp[i] += b.lit(n) * g.shut[i].max(0.25); }
+            for n in b.n.iter().filter(|n| n.alive && n.air) {
+                let i = cell(n.x, n.y);
+                let v = b.lit(n) * g.shut[i].max(0.25);
+                if v > 0.0 { lamp[i] += v; any = true; }
+            }
         }
+        if !any { g.lamp.fill(0.0); return; }
         g.lamp = crate::history::blur(&lamp, W, H, 9).iter().map(|v| (v * 26.0).min(0.42)).collect();
     }
 
@@ -484,34 +497,57 @@ impl Life {
     fn grow(&mut self, g: &Ground, r: &Rates, seed: u64) {
         // The large look much further, so they are kept in wider buckets of their own.
         const WIDE: [usize; 3] = [6, 20, 60];
+        #[derive(Clone, Copy)]
+        struct BNode { x: f32, y: f32, s: f32, bi: u16, ni: u32 }
         let level = |s: f32| if s <= 0.8 { 0 } else if s <= 2.4 { 1 } else { 2 };
         let place = |l: usize, x: f32, y: f32| (y as usize / WIDE[l]) * (W / WIDE[l] + 1) + x as usize / WIDE[l];
-        let mut buckets: [Vec<Vec<(u16, u32)>>; 3] = WIDE.map(|b| vec![Vec::new(); (W / b + 1) * (H / b + 1)]);
+        let mut buckets: [Vec<Vec<BNode>>; 3] = WIDE.map(|b| vec![Vec::new(); (W / b + 1) * (H / b + 1)]);
+        let mut level_max_s = [0.0f32; 3];
         for (bi, b) in self.bodies.iter().enumerate().filter(|(_, b)| b.alive && b.walk.is_none()) {
-            for (ni, n) in b.n.iter().enumerate().filter(|(_, n)| n.alive) { let l = level(n.s); buckets[l][place(l, n.x, n.y)].push((bi as u16, ni as u32)); }
+            for (ni, n) in b.n.iter().enumerate().filter(|(_, n)| n.alive) {
+                let l = level(n.s);
+                if n.s > level_max_s[l] { level_max_s[l] = n.s; }
+                buckets[l][place(l, n.x, n.y)].push(BNode { x: n.x, y: n.y, s: n.s, bi: bi as u16, ni: ni as u32 });
+            }
         }
         let mut pull: Vec<Vec<Pull>> = self.bodies.iter().map(|b| vec![Pull::default(); b.n.len()]).collect();
         let sp = 4usize;
         let e = seed ^ (self.tick as u64 / 40) << 8;
-        let most = [0.8f32, 2.4, r.giant];
-        let look = |rows: std::ops::Range<usize>| { let mut found: Vec<(u16, u32, (f32, f32), f32, f32)> = vec![]; for gy in rows { for gx in 1..W / sp - 1 {
+        let bw = WIDE.map(|w| W / w + 1);
+        for gy in 1..H / sp - 1 { for gx in 1..W / sp - 1 {
             let mx = (gx as f32 + hash(e, gx as i64, gy as i64)) * sp as f32;
             let my = (gy as f32 + hash(e ^ 5, gx as i64, gy as i64)) * sp as f32;
             let i = cell(mx, my);
             let air = g.open(i);
             if !air && !g.enter(i) { continue; }
             let mut best = (r.reach, None);
-            for l in 0..3 {
-                let (w, c) = (WIDE[l] as f32, r.reach * most[l]);
+            'levels: for l in 0..3 {
+                if level_max_s[l] == 0.0 { continue; }
+                let (w, c) = (WIDE[l] as f32, best.0 * level_max_s[l]);
                 let (a, z) = (((mx - c).max(0.0) / w) as usize, ((mx + c).min(W as f32 - 1.0) / w) as usize);
-                for by in ((my - c).max(0.0) / w) as usize..=((my + c).min(H as f32 - 1.0) / w) as usize { for bx in a..=z {
-                    for &(bi, ni) in &buckets[l][by * (W / WIDE[l] + 1) + bx] {
-                        let n = &self.bodies[bi as usize].n[ni as usize];
-                        // Near is judged against how large the limb is built.
-                        let d = (n.x - mx).hypot(n.y - my) / n.s;
-                        if d < best.0 { best = (d, Some((bi, ni))); }
+                let (ya, yz) = (((my - c).max(0.0) / w) as usize, ((my + c).min(H as f32 - 1.0) / w) as usize);
+                let stride = bw[l];
+                for by in ya..=yz {
+                    let row_off = by * stride;
+                    for bx in a..=z {
+                        let list = &buckets[l][row_off + bx];
+                        if list.is_empty() { continue; }
+                        for bn in list {
+                            let max_d = best.0 * bn.s;
+                            let dx = bn.x - mx;
+                            if dx.abs() >= max_d { continue; }
+                            let dy = bn.y - my;
+                            if dy.abs() >= max_d { continue; }
+                            if dx * dx + dy * dy > max_d * max_d * 1.0001 { continue; }
+                            // Near is judged against how large the limb is built.
+                            let d = dx.hypot(dy) / bn.s;
+                            if d < best.0 {
+                                best = (d, Some((bn.bi, bn.ni)));
+                                if d < r.clear { break 'levels; }
+                            }
+                        }
                     }
-                } }
+                }
             }
             let (d, Some((bi, ni))) = best else { continue };
             if d < r.clear { continue; }
@@ -531,19 +567,13 @@ impl Life {
             let food = near * b.t.taste * (1.0 - 0.6 * b.t.stiff) * b.price[2] * 2.0;
             let s = food + if air { r.cast * b.t.taste * b.t.taste * b.t.stiff * b.t.stiff } else { 0.0 } + if air { g.light[i] * g.light[i] * b.price[0] * (1.25 * (1.0 - b.t.taste)).min(1.0) } else { g.water[i] * b.price[1] * 0.8 };
             if s < 0.03 { continue; }
-            found.push((bi, ni, ((mx - n.x) / d, (my - n.y) / d), s, s * n.s / d));
-        } } found };
-        // Looked for side by side and added up in one order, so a world never depends on how threads ran.
-        const LANES: usize = 6;
-        let (g, rows) = (&*g, H / sp - 2);
-        let look = &look;
-        let found: Vec<_> = std::thread::scope(|t| (0..LANES).map(|k| t.spawn(move || look(1 + rows * k / LANES..1 + rows * (k + 1) / LANES))).collect::<Vec<_>>().into_iter().map(|h| h.join().expect("lane")).collect());
-        for (bi, ni, u, s, near) in found.into_iter().flatten() {
+            let u = ((mx - n.x) / d, (my - n.y) / d);
+            let near = s * n.s / d;
             let p = &mut pull[bi as usize][ni as usize];
             p.v = (p.v.0 + u.0 * s, p.v.1 + u.1 * s);
             p.sum += s;
             if near > p.best { p.best = near; p.to = u; }
-        }
+        } }
         for (bi, b) in self.bodies.iter_mut().enumerate().filter(|(_, b)| b.alive && b.walk.is_none() && !b.dormant()) {
             let mut c: Vec<(f32, u32)> = pull[bi].iter().enumerate().filter(|(i, p)| p.sum > 0.0 && !b.forks_near(*i as u32, r)).map(|(i, p)| (p.sum, i as u32)).collect();
             let (low, high) = c.iter().fold((f32::MAX, f32::MIN), |(l, h), (field, _)| (l.min(*field), h.max(*field)));
@@ -605,9 +635,8 @@ impl Life {
                 });
                 let Some((x, y, dx, dy, air, run)) = spot else { continue };
                 let l = level(ns);
-                let crowd = buckets[l][place(l, x, y)].iter().any(|(o, q)| *o as usize == bi && *q != ni && {
-                    let o = &b.n[*q as usize];
-                    (o.x - x).hypot(o.y - y) < 0.75 * step
+                let crowd = buckets[l][place(l, x, y)].iter().any(|bn| bn.bi as usize == bi && bn.ni != ni && {
+                    (bn.x - x).hypot(bn.y - y) < 0.75 * step
                 });
                 if crowd { continue; }
                 b.store -= r.build * (0.5 + b.t.stiff);
@@ -629,7 +658,7 @@ impl Body {
         let m = g.matter(cell(x, y));
         let s = size_at_the_stem(&t);
         let n = vec![Node::new(x, y, vec![1], (0.0, 1.0), 0.0, false, s.powf(0.25).min(s)), Node::new(x, y - 1.2, vec![0], (0.0, -1.0), 0.0, true, s)];
-        Body { ticks: 0, s, n, hub: 0, t, store, born: (x, y), alive: true, price: [1.0; 3], path: vec![(x, y)], count: 2, intake: [0.0; 3], line, mix: m.mix, tone: m.tone, loose: 0.0, walk: None, jaw: 0.05, guard: 0.0, chase: Chase::default(), flesh_eaten: 0.0, eaten_by: None, vigour: 1.0, hardy: 0.0 }
+        Body { ticks: 0, s, n, hub: 0, t, store, born: (x, y), alive: true, price: [1.0; 3], path: vec![(x, y)], count: 2, intake: [0.0; 3], line, mix: m.mix, tone: m.tone, loose: 0.0, walk: None, jaw: 0.05, guard: 0.0, chase: Chase::default(), flesh_eaten: 0.0, eaten_by: None, vigour: 1.0, patience: 1.0, hardy: 0.0 }
     }
 
     /// Light a node gives off: tips and feeding surfaces only.
@@ -743,7 +772,7 @@ impl Body {
         self.store -= upkeep;
         self.ticks += 1;
         if self.ticks % 6 == 0 { settle(self, &order, &par, &holds, r); }
-        if walks { self.store = self.store.min((30.0 + self.count as f32 * 0.4) * (0.4 + 1.2 * self.t.hoard)); self.keep_trail(); return; }
+        if walks { self.store = self.store.min(self.most_it_can_keep()); self.keep_trail(); return; }
         // The hub walks toward the heavier side, so nothing marks one end of a body as its root.
         let total = val[self.hub as usize].max(1e-6);
         let old = self.hub;
@@ -755,7 +784,7 @@ impl Body {
             if !self.n[i].alive || a == self.hub { continue; }
             let nd = &mut self.n[i];
             nd.debt = if val[i] < cost[i] * poor { nd.debt + 1.0 } else { (nd.debt - 2.0).max(0.0) };
-            let wait = r.patience * (0.25 + 0.75 * self.t.stiff);
+            let wait = self.patience * r.patience * (0.25 + 0.75 * self.t.stiff);
             if nd.debt < wait || nd.age < wait * 1.5 { continue; }
             let p = par[i];
             self.n[p as usize].link.retain(|c| *c != a);
@@ -774,9 +803,11 @@ impl Body {
         let held = self.n.iter().any(|n| n.alive && { let c = cell(n.x, n.y); g.solid(c) || touching(g, c) });
         let hub = &self.n[self.hub as usize];
         if !held || !hub.alive || self.store < -6.0 || (self.count < 3 && hub.age > 200.0) { self.alive = false; }
-        self.store = self.store.min((30.0 + self.count as f32 * 0.4) * (0.4 + 1.2 * self.t.hoard));
+        self.store = self.store.min(self.most_it_can_keep());
         self.keep_trail();
     }
+
+    fn most_it_can_keep(&self) -> f32 { (30.0 + self.count as f32 * 0.4) * (0.4 + 1.2 * self.t.hoard) }
 
     fn lie_dormant(&mut self, r: &Rates) {
         self.intake = [0.0; 3];
@@ -790,6 +821,146 @@ impl Body {
         let (hub, l) = (&self.n[self.hub as usize], self.path[self.path.len() - 1]);
         if (l.0 - hub.x).hypot(l.1 - hub.y) > 3.0 * self.s { self.path.push((hub.x, hub.y)); }
     }
+}
+
+pub fn steps_through_the_open(g: &Ground, from: &[usize]) -> Vec<u32> {
+    let mut steps = vec![u32::MAX; N];
+    for i in from { steps[*i] = 0; }
+    let mut next: std::collections::VecDeque<usize> = from.iter().copied().collect();
+    while let Some(i) = next.pop_front() {
+        if i < W || i >= N - W { continue; }
+        for n in [i - 1, i + 1, i - W, i + W] { if g.open(n) && steps[n] == u32::MAX { steps[n] = steps[i] + 1; next.push_back(n); } }
+    }
+    steps
+}
+
+/// Let out, the food lies thickest where the wall broke and thinner the further it has run from there, in and out.
+pub fn food_run_out(opened: &Ground, s: &crate::sealed::Shut, mouth: (f32, f32)) -> Ground {
+    const FOOD_ON_A_CELL_NEAR_THE_MOUTH: f32 = 1.6;
+    const SPILLS_PERSON_HEIGHTS_FOR_A_PERSON_SQUARE: f32 = 1.2;
+    let mut own = opened.clone();
+    let inside: std::collections::BTreeSet<usize> = s.cells.iter().copied().collect();
+    let rim: Vec<usize> = (W + 1..N - W - 1).filter(|i| own.solid(*i) && [i - 1, i + 1, i - W, i + W].iter().any(|n| inside.contains(n))).collect();
+    lay_food_on(&mut own, &rim, s.held.food);
+    for i in &rim { (own.dead[*i], own.dead_cap[*i]) = (0.0, 0.0); }
+    let from_the_mouth = |i: usize| ((i % W) as f32 - mouth.0).hypot((i / W) as f32 - mouth.1);
+    let led_to = steps_through_the_open(opened, &s.cells);
+    let at_the_mouth = (0..N).filter(|i| led_to[*i] < u32::MAX).min_by(|a, b| from_the_mouth(*a).total_cmp(&from_the_mouth(*b))).into_iter().collect::<Vec<_>>();
+    let steps_from_the_mouth = steps_through_the_open(opened, &at_the_mouth);
+    let deepest = s.cells.iter().map(|i| steps_from_the_mouth[*i]).filter(|steps| *steps < u32::MAX).max().unwrap_or(0) as f32;
+    let runs = deepest.max(SPILLS_PERSON_HEIGHTS_FOR_A_PERSON_SQUARE * s.held.food.sqrt() * crate::history::person_cells_at(opened.zoom));
+    for i in W + 1..N - W - 1 {
+        if !own.solid(i) { continue; }
+        let steps = [i - 1, i + 1, i - W, i + W].iter().map(|n| steps_from_the_mouth[*n]).min().unwrap_or(u32::MAX);
+        let left_here = FOOD_ON_A_CELL_NEAR_THE_MOUTH * (1.0 - steps as f32 / runs.max(1.0));
+        if left_here > 0.0 { (own.dead[i], own.dead_cap[i]) = (own.dead[i].max(left_here), own.dead_cap[i].max(left_here)); }
+    }
+    own
+}
+
+fn lay_food_on(own: &mut Ground, rim: &[usize], food: f32) {
+    const CRACK_A_ROOT_FITS: f32 = 0.05;
+    const MOST_FOOD_ON_A_CELL: f32 = 3.0;
+    const DAMP_OF_A_CLOSED_WALL: f32 = 0.3;
+    let each = (food * crate::history::person_cells_at(own.zoom).sq() / rim.len().max(1) as f32).min(MOST_FOOD_ON_A_CELL);
+    for i in rim { (own.k[*i], own.dead_cap[*i], own.dead[*i], own.water_cap[*i]) = (own.k[*i].max(CRACK_A_ROOT_FITS), each, each, own.water_cap[*i].max(DAMP_OF_A_CLOSED_WALL)); }
+}
+
+impl Life {
+    /// The world's own kinds, left in a closed hollow for as long as its wall has held, on what its walls let in.
+    pub fn shut_in_with(g: &Ground, s: &crate::sealed::Shut, r: &Rates) -> Self {
+        const TICKS_FOR_EACH_STRENGTH_OF_WALL: f32 = 45.0;
+        const FEWEST_TICKS: f32 = 160.0;
+        const MOST_TICKS: f32 = 520.0;
+        Self::shut_in_for(g, s, r, (TICKS_FOR_EACH_STRENGTH_OF_WALL * s.weakest.strength).clamp(FEWEST_TICKS, MOST_TICKS) as usize)
+    }
+
+    pub fn shut_in_for(g: &Ground, s: &crate::sealed::Shut, r: &Rates, ticks: usize) -> Self {
+        const ROOM_CELLS_FOR_EACH_START: usize = 380;
+        const TRIES_PER_START: usize = 400;
+        const STORE_AT_THE_START: f32 = 7.0;
+        let seed = g.seed ^ 0x5EA1ED;
+        let mut own = g.clone();
+        let mut inside = vec![false; N];
+        for i in &s.cells { inside[*i] = true; }
+        let rim: Vec<usize> = (W + 1..N - W - 1).filter(|i| !inside[*i] && [i - 1, i + 1, i - W, i + W].iter().any(|n| inside[*n])).collect();
+        for i in (0..N).filter(|i| !inside[*i]) { (own.cell[i], own.k[i], own.dead[i], own.dead_cap[i], own.film[i]) = (Cell::Rock, 0.0, 0.0, 0.0, 0.0); }
+        lay_food_on(&mut own, &rim, s.held.food);
+        let lines = founders(g.seed, vastness(g.zoom), g.year.as_ref());
+        let starts = 1 + s.cells.len() / ROOM_CELLS_FOR_EACH_START;
+        let mut bodies: Vec<Body> = vec![];
+        for tries in 0..starts * TRIES_PER_START {
+            if bodies.len() >= starts || rim.is_empty() || s.held.food <= 0.0 { break; }
+            let mut rng = Rng::new(seed ^ (tries as u64 + 1) << 20);
+            let i = rim[(rng.unit() * rim.len() as f32) as usize % rim.len()];
+            let (x, y) = ((i % W) as f32 + 0.5, (i / W) as f32 + 0.5);
+            let (floor, roof) = (inside[i - W], inside[i + W]);
+            if floor == roof || bodies.iter().any(|b| (b.born.0 - x).hypot(b.born.1 - y) < 9.0) { continue; }
+            let dark: Vec<f32> = lines.iter().map(|(t, w)| w * (0.05 + t.taste * (0.6 + 0.6 * t.form.glow)).cube()).collect();
+            let mut roll = rng.unit() * dark.iter().sum::<f32>();
+            let who = dark.iter().position(|f| { roll -= f; roll <= 0.0 }).unwrap_or(0);
+            let mut t = lines[who].0.child(&mut rng, 0.07);
+            (t.taste, t.stiff) = (0.5 + 0.5 * t.taste, 0.35 * t.stiff);
+            let mut body = Body::new(&own, x, y, t, STORE_AT_THE_START, 0);
+            if roof { body.t.form.lift = 0.0; body.n[1] = Node::new(x, y + 1.2, vec![0], (0.0, 1.0), 0.0, true, body.s); }
+            bodies.push(body);
+        }
+        let mut life = Life { bodies, tick: 0, lay: Lay::default(), wind: 0.0, shut: inside.iter().map(|i| !i).collect() };
+        for _ in 0..ticks { life.step(&mut own, r, seed); }
+        life.bodies.retain(|b| b.alive);
+        life.bodies.iter_mut().for_each(|b| b.vigour = 0.0);
+        life
+    }
+
+    pub fn woken(&self, g: &Ground, seconds: f32) -> Self {
+        let mut awake = Life { bodies: self.bodies.clone(), tick: self.tick, lay: Lay::default(), wind: self.wind, shut: vec![] };
+        awake.bodies.iter_mut().for_each(|b| b.vigour = 1.0);
+        awake.set_out(g, g.seed ^ 0x5EA1ED, seconds);
+        awake
+    }
+
+    /// Let out, they grow by the same rules as anything free, on what was shut in with them.
+    pub fn grown_free(&self, opened: &Ground, s: &crate::sealed::Shut, mouth: (f32, f32), r: &Rates, frames: usize) -> Vec<Life> {
+        const STORE_FROM_A_PERSON_SQUARE_HELD: f32 = 400.0;
+        const TICKS_EACH_FRAME: usize = 3;
+        const PARTS_OF_A_LIMB_THAT_IS_OUT: usize = 2;
+        const YOUNG_CARRY_PERSON_HEIGHTS_A_SECOND: f32 = 2.0;
+        let inside: std::collections::BTreeSet<usize> = s.cells.iter().copied().collect();
+        let mut own = food_run_out(opened, s, mouth);
+        own.year = None;
+        let mut life = Life { bodies: self.bodies.iter().filter(|b| b.walk.is_none()).cloned().collect(), tick: self.tick, lay: Lay::default(), wind: self.wind, shut: vec![false; N] };
+        for b in &mut life.bodies { b.vigour = 1.0; }
+        let steps_from_the_hollow = steps_through_the_open(opened, &s.cells);
+        let carried_each_frame = YOUNG_CARRY_PERSON_HEIGHTS_A_SECOND * crate::history::person_cells_at(opened.zoom) / 30.0;
+        let slept_as: Vec<usize> = life.bodies.iter().map(|b| b.count).collect();
+        let mut left = STORE_FROM_A_PERSON_SQUARE_HELD * (s.held.food + s.held.light);
+        (0..frames).map(|frame| {
+            life.shut = steps_from_the_hollow.iter().map(|steps| *steps as f32 > carried_each_frame * frame as f32).collect();
+            for _ in 0..TICKS_EACH_FRAME {
+                for b in life.bodies.iter_mut().filter(|b| b.alive) {
+                    let eaten = (b.most_it_can_keep() - b.store).clamp(0.0, left);
+                    (b.store, left) = (b.store + eaten, left - eaten);
+                }
+                let out: Vec<bool> = life.bodies.iter().map(|b| b.alive && b.n.iter().filter(|n| n.alive && n.air && !inside.contains(&cell(n.x, n.y))).count() >= PARTS_OF_A_LIMB_THAT_IS_OUT).collect();
+                for (k, b) in life.bodies.iter_mut().enumerate() {
+                    b.patience = if left > 0.0 && (out[k] || slept_as.get(k).is_some_and(|parts| b.count <= *parts)) { f32::INFINITY } else { 1.0 };
+                }
+                life.step(&mut own, r, opened.seed ^ 0x5EA1ED);
+            }
+            Life { bodies: life.bodies.clone(), tick: life.tick, lay: Lay::default(), wind: life.wind, shut: vec![] }
+        }).collect()
+    }
+
+    pub fn walkers(&self) -> Life { Life { bodies: self.bodies.iter().filter(|b| b.walk.is_some()).cloned().collect(), tick: self.tick, lay: Lay::default(), wind: self.wind, shut: vec![] } }
+
+    pub fn light_they_make(&self, g: &Ground, awake: f32) -> Vec<f32> {
+        const LEFT_WHILE_ASLEEP: f32 = 0.12;
+        let mut own = Ground { lamp: vec![0.0; N], ..g.clone() };
+        self.shine(&mut own);
+        own.lamp.iter().map(|v| v * (LEFT_WHILE_ASLEEP + (1.0 - LEFT_WHILE_ASLEEP) * awake)).collect()
+    }
+
+    pub fn beside(mut self, others: Life) -> Life { self.bodies.extend(others.bodies); self }
 }
 
 #[cfg(test)]
@@ -822,9 +993,9 @@ mod tests {
         const PATCH_CELLS: usize = 12;
         const FAR_CELLS: f32 = 90.0;
         for seed in [521, 58] {
-            let make = || Ground::make(seed, &Rates::default(), crate::land::Land::born(seed), &crate::history::Canvas::make(seed));
-            let (as_it_was, mut changed) = (make(), make());
-            let before = Life::seed(&as_it_was, seed, 160);
+            let as_it_was = crate::tests::plain_ground(seed);
+            let mut changed = as_it_was.clone();
+            let before = Life::seed(as_it_was, seed, 160);
             let middle = before.bodies[20].born;
             for dy in 0..PATCH_CELLS { for dx in 0..PATCH_CELLS { changed.cell[cell(middle.0 + dx as f32 - 6.0, middle.1 + dy as f32 - 6.0)] = Cell::Air; } }
             let after = Life::seed(&changed, seed, 160);
@@ -843,7 +1014,7 @@ mod tests {
         for seed in [521, 58, 18] {
             let grown_with = |one_more: bool| {
                 let r = Rates::default();
-                let mut g = Ground::make(seed, &r, crate::land::Land::born(seed), &crate::history::Canvas::make(seed));
+                let mut g = crate::tests::plain_ground(seed).clone();
                 let mut life = Life::seed(&g, seed, 160);
                 let near = life.bodies[20].born;
                 if one_more { let t = life.bodies[20].t; life.bodies.insert(0, Body::new(&g, near.0 + 7.0, near.1, t, 7.0, 0)); }
@@ -857,14 +1028,21 @@ mod tests {
         }
     }
 
+    fn drained(seed: u64) -> &'static Ground {
+        static DRAINED: crate::tests::GrownOnce<Ground> = crate::tests::GrownOnce::new();
+        DRAINED.world(seed, || {
+            let mut c = crate::tests::plain_canvas(seed).clone();
+            c.let_shut_water_out();
+            Ground::make(seed, &Rates::default(), crate::land::Land::born(seed), &c)
+        })
+    }
+
     #[test]
     fn nothing_is_born_in_a_hollow_with_no_way_out() {
         for seed in [405, 473] {
-            let mut c = crate::history::Canvas::make(seed);
-            c.let_shut_water_out();
-            let g = Ground::make(seed, &Rates::default(), crate::land::Land::born(seed), &c);
-            let shut = shut_in(&g);
-            let born = Life::seed(&g, seed, 160).bodies.iter().filter(|b| { let i = cell(b.born.0, b.born.1); let grows_down = b.n[1].y > b.born.1; if g.open(i + W) && (grows_down || !g.open(i - W)) { shut[i + W] } else { shut[i - W] } }).count();
+            let g = drained(seed);
+            let shut = shut_in(g);
+            let born = Life::seed(g, seed, 160).bodies.iter().filter(|b| { let i = cell(b.born.0, b.born.1); let grows_down = b.n[1].y > b.born.1; if g.open(i + W) && (grows_down || !g.open(i - W)) { shut[i + W] } else { shut[i - W] } }).count();
             assert_eq!(born, 0, "seed {seed}");
         }
     }
@@ -873,9 +1051,7 @@ mod tests {
     fn no_young_land_in_a_hollow_with_no_way_out() {
         const TICKS: usize = 150;
         let r = Rates::default();
-        let mut c = crate::history::Canvas::make(405);
-        c.let_shut_water_out();
-        let mut g = Ground::make(405, &r, crate::land::Land::born(405), &c);
+        let mut g = drained(405).clone();
         let shut = shut_in(&g);
         let mut life = Life::seed(&g, 405, 160);
         for _ in 0..TICKS { life.step(&mut g, &r, 405); }

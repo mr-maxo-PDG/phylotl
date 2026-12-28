@@ -4,19 +4,59 @@ use crate::fly::{wingbeat, Flight, Flock, OFFERS};
 use crate::ground::{at, Cell, Ground, H, N, W};
 use crate::law::Powers;
 use crate::motion::{speed_at, Motion};
-use crate::rng::{hash, Rng};
-use crate::tone::{answer, bubble, hold, howl, lean, loudness, ring, shaped, thin, wait, Filter, Part, Wander, SAMPLES_PER_LOOK, RATE};
+use crate::rng::Rng;
+use crate::sea::Sea;
+use crate::shoal::Shoals;
+use crate::tone::{bubble, hold, howl, lean, loudness, ring, shaped, thin, wait, Filter, Part, Wander, SAMPLES_PER_LOOK, RATE};
 use crate::wind::{metres_per_cell, Wind};
 use std::collections::{BTreeMap, VecDeque};
 use std::f32::consts::TAU;
 
-pub const STEMS: [&str; 13] = ["breeze", "leaves", "stems", "mouths", "waves", "falls", "drips", "pumps", "limbs", "creaks", "grit", "wings", "rain"];
+struct Sort { name: &'static str, most_voices: usize, source_width_metres: f32 }
+
+const SORTS: [Sort; 15] = [
+    Sort { name: "breeze", most_voices: 5, source_width_metres: 1.0 },
+    Sort { name: "leaves", most_voices: 26, source_width_metres: 0.8 },
+    Sort { name: "stems", most_voices: 10, source_width_metres: 0.8 },
+    Sort { name: "mouths", most_voices: 10, source_width_metres: 0.6 },
+    Sort { name: "waves", most_voices: 14, source_width_metres: 1.0 },
+    Sort { name: "falls", most_voices: 10, source_width_metres: 0.5 },
+    Sort { name: "drips", most_voices: 30, source_width_metres: 0.3 },
+    Sort { name: "pumps", most_voices: 8, source_width_metres: 0.4 },
+    Sort { name: "limbs", most_voices: 40, source_width_metres: 0.3 },
+    Sort { name: "creaks", most_voices: 10, source_width_metres: 0.6 },
+    Sort { name: "wings", most_voices: 14, source_width_metres: 0.14 },
+    Sort { name: "rain", most_voices: 16, source_width_metres: 0.9 },
+    Sort { name: "breaks", most_voices: 24, source_width_metres: 0.8 },
+    Sort { name: "bubbles", most_voices: 30, source_width_metres: 0.3 },
+    Sort { name: "swims", most_voices: 24, source_width_metres: 0.5 },
+];
+
+pub const STEMS: [&str; SORTS.len()] = {
+    let mut names = [""; SORTS.len()];
+    let mut k = 0;
+    while k < SORTS.len() { names[k] = SORTS[k].name; k += 1; }
+    names
+};
 const BREEZE: usize = 0; const LEAVES: usize = 1; const STALKS: usize = 2; const MOUTHS: usize = 3; const WAVES: usize = 4; const FALLS: usize = 5;
-const DRIPS: usize = 6; const PUMPS: usize = 7; const LIMBS: usize = 8; const CREAKS: usize = 9; const GRIT: usize = 10; const WINGS: usize = 11; const RAIN: usize = 12;
-const MOST_VOICES_PER_STEM: [usize; 13] = [5, 26, 10, 10, 14, 10, 30, 8, 40, 10, 14, 48, 16];
-const SOURCE_WIDTH_METRES: [f32; 13] = [1.0, 0.8, 0.8, 0.6, 1.0, 0.5, 0.3, 0.4, 0.3, 0.6, 0.3, 0.14, 0.9];
+const DRIPS: usize = 6; const PUMPS: usize = 7; const LIMBS: usize = 8; const CREAKS: usize = 9; const WINGS: usize = 10; const RAIN: usize = 11; const BREAKS: usize = 12; const BUBBLES: usize = 13; const SWIMS: usize = 14;
+const MOST_VOICES_PER_STEM_OFF_THE_SCREEN: usize = 2;
+const SHARE_HEARD_OF_WHAT_IS_OFF_THE_SCREEN: f32 = 0.3;
+const FARTHEST_A_THING_ON_SCREEN_SOUNDS_OVER_THE_WIDTH_SHOWN: f32 = 0.2;
+const SOUND_FADES_PAST_THE_EDGE_OVER_THE_WIDTH_SHOWN: f32 = 0.12;
+const WIDTH_OF_FALLING_WATER_DRAWN_CELLS: f32 = 2.0;
+const WIDTH_OF_A_FULL_FALL_OVER_THE_WIDTH_SHOWN: f32 = 0.012;
+const FARTHEST_THE_CAMERA_STANDS_METRES: f32 = 9.0;
+const THE_CAMERA_STANDS_BACK_BY_THIS_SHARE_OF_THE_WIDTH_SHOWN: f32 = 0.08;
+const LOUDER_BECAUSE_THE_LISTENER_STANDS_BACK: f32 = 3.0;
+const SHARE_OF_A_LOUDNESS_GAP_BETWEEN_SORTS_CLOSED: f32 = 0.5;
+const WHAT_IS_SEEN_TO_HAPPEN_STANDS_OUT_BY: f32 = 2.2;
+const NEVER_LIFTED_AS_NO_ONE_SEES_THEM_SOUND: [usize; 3] = [STALKS, MOUTHS, PUMPS];
+const WATER_SOUNDS: [usize; 4] = [WAVES, FALLS, DRIPS, BUBBLES];
+const SWIMMERS_OVER_THE_LOUDEST_WATER_SEEN: f32 = 0.708;
+const LOUDEST_SWIMMERS_WITH_NO_WATER_HEARD: f32 = 0.0024;
+const HEARD_ONLY_AS_SEPARATE_EVENTS: [usize; 4] = [DRIPS, LIMBS, BUBBLES, BREAKS];
 const FRESH_BREEZE_METRES_PER_SECOND: f32 = 7.0;
-const FETCH_PAST_VIEW_METRES: f32 = 20_000.0;
 const LANES: usize = 6;
 const SHARE_OF_WIND_HEARD_AS_STEADY: f32 = 0.55;
 const SHARE_OF_WIND_PITCH_THAT_HOLDS_STILL: f32 = 0.15;
@@ -27,32 +67,63 @@ const LOUDNESS_A_FRESH_BREEZE_PLACE_IS_PLAYED_AT: f32 = 0.086;
 const SHARE_OF_QUIET_THAT_STAYS_QUIET: f32 = 0.65;
 const LOUDER_THAN_USUAL_BEFORE_THE_EAR_EASES: f32 = 1.5;
 const SHARE_OF_A_SUDDEN_SWELL_EASED: f32 = 0.7;
-const SHARE_OF_LEAF_SOUND_WITH_NO_BRANCH_MOVING: f32 = 0.06;
 const LEAF_SPEED_THAT_RUSTLES_LIKE_A_FRESH_BREEZE_METRES_PER_SECOND: f32 = 0.35;
 const LEAST_SWELL_SEEN_CELLS: f32 = 0.5;
 const LEAST_RUB_HEARD_METRES_PER_SECOND: f32 = 0.01;
 const CELLS_ONE_VOICE_OF_STEPS_COVERS: usize = 40;
-const SHARE_OF_LEAF_SOUND_THAT_IS_SMOOTH: f32 = 0.35;
+const SHARE_OF_LEAF_SOUND_THAT_IS_SMOOTH: f32 = 0.04;
+const MOST_LEAF_CONTACTS_TOLD_APART_IN_A_SECOND: f32 = 22.0;
+const ONE_CONTACT_IS_LOUDER_WHEN_FEW_SOUND_BY: f32 = 2.5;
+const AIR_HEARD_WHERE_NOTHING_MOVES: f32 = 0.3;
+const SHARE_OF_THE_WIDTH_SHOWN_AT_WHICH_A_BODY_IS_CLOSE: f32 = 0.05;
 const SHARE_OF_A_TRICKLE_THAT_HISSES: f32 = 0.2;
 
-pub struct World<'a> { pub g: &'a Ground, pub life: &'a Life, pub flock: &'a Flock, pub flight: &'a Flight, pub wind: &'a Wind, pub motion: &'a Motion }
+pub struct World<'a> { pub g: &'a Ground, pub life: &'a Life, pub flock: &'a Flock, pub flight: &'a Flight, pub wind: &'a Wind, pub motion: &'a Motion, pub sea: Option<&'a Sea>, pub shoals: Option<&'a Shoals>, pub given: &'a [Given], pub shown: Shown }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Shown { pub left: f32, pub top: f32, pub wide: f32, pub high: f32 }
+
+impl Shown {
+    pub fn whole() -> Self { Shown { left: 0.0, top: 0.0, wide: W as f32, high: H as f32 } }
+
+    fn share_in_view(&self, x: f32, y: f32) -> f32 {
+        let past = (self.left - x).max(x - self.left - self.wide).max(self.top - y).max(y - self.top - self.high).max(0.0);
+        (1.0 - past / (SOUND_FADES_PAST_THE_EDGE_OVER_THE_WIDTH_SHOWN * self.wide)).clamp(0.0, 1.0)
+    }
+
+    fn holds(&self, x: f32, y: f32) -> bool { x >= self.left && y >= self.top && x <= self.left + self.wide && y <= self.top + self.high }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gives { Rock { hard: f32 }, Fluid, Front { full: f32 } }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Given { pub sec: f32, pub x: f32, pub y: f32, pub what: Gives, pub cells: f32, pub cells_per_second: f32 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sight { Drawn, Air, Unseen }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Share { pub stem: usize, pub x: f32, pub y: f32, pub metres: f32, pub power: f32, pub sight: Sight }
 
 #[derive(Clone, Debug)]
 enum Kind {
-    Edge { rough: f32, open: f32 },
+    Edge { rough: f32, open: f32, moves: f32 },
     Leaf { mass: f32, long: f32, dry: f32, open: f32, speeds: Vec<f32> },
-    Stalk { thick: f32, run: f32, open: f32 },
+    Stalk { thick: f32, run: f32, open: f32, seen: f32 },
     Mouth { hz: [f32; 3], wide: f32, open: f32, sharp: f32 },
     Wave { high: f32, every: f32, steep: f32, loose: bool, shore: bool },
     Fall { drop: f32, flow: f32, pool: bool },
-    Drip { every: f32, seen_landing_first: Option<f32>, drop: f32, pool: bool, hard: f32, bead: f32 },
-    Pump { hz: f32, wide: f32, phase: f32 },
+    Drip { every: f32, seen_landing_first: f32, drop: f32, pool: bool, hard: f32, bead: f32 },
+    Pump { hz: f32, wide: f32, phase: f32, close: f32 },
     Steps { steps: Vec<Step> },
     Rub { s: f32, loose: bool, speeds: Vec<f32> },
     Creak { load: f32, thick: f32, tall: f32 },
-    Grit { hard: f32, every: f32, many: f32 },
     Wing { who: usize },
     Rain { onto: Onto, rain: Rainfall, wide_metres: f32 },
+    Breaks { given: Vec<Given> },
+    Pops { first: f32, every: f32, radius: f32 },
+    Swim { who: usize },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,7 +156,7 @@ impl Rainfall {
 #[derive(Clone, Debug)]
 pub struct Voice { pub stem: usize, pub x: f32, pub y: f32, loud: f32, kind: Kind }
 
-pub struct Take { pub dry: Vec<[f32; 2]>, pub wet: Vec<f32> }
+pub struct Take { pub dry: Vec<[f32; 2]>, pub wet: Vec<f32>, pub shares: Vec<Share> }
 
 #[derive(Default, Clone, Copy)]
 struct Heap { sum: f32, x: f32, y: f32, a: f32, b: f32, c: f32 }
@@ -98,6 +169,13 @@ impl Heap {
 
 fn spot(x: f32, y: f32) -> usize { at((x.max(1.0) as usize).min(W - 2), (y.max(1.0) as usize).min(H - 2)) }
 
+impl<'a> World<'a> {
+    pub fn of(g: &'a Ground, life: &'a Life, flock: &'a Flock, flight: &'a Flight, wind: &'a Wind, motion: &'a Motion) -> Self { World { g, life, flock, flight, wind, motion, sea: None, shoals: None, given: &[], shown: Shown::whole() } }
+}
+
+fn air_heard_where(moves: f32) -> f32 { AIR_HEARD_WHERE_NOTHING_MOVES + (1.0 - AIR_HEARD_WHERE_NOTHING_MOVES) * moves }
+
+
 impl World<'_> {
     pub fn voices(&self) -> Vec<Voice> {
         let mut v = vec![];
@@ -107,7 +185,7 @@ impl World<'_> {
         self.water(&mut v);
         self.drops(&mut v);
         self.bodies(&mut v);
-        self.grit(&mut v);
+        self.breaks(&mut v); self.bubbles(&mut v); self.swims(&mut v);
         self.rain(&mut v);
         let m = metres_per_cell(self.g);
         for (who, f) in self.flock.flyers.iter().enumerate() {
@@ -129,7 +207,143 @@ impl World<'_> {
             let open = xs.iter().map(|x| 1.0 - g.shut[at(*x, top[*x] - 1)]).sum::<f32>() / xs.len() as f32;
             let rough = (0.25 + 0.45 * hard + 0.3 * climb.min(1.5)).min(1.2);
             let y = xs.iter().map(|x| top[*x]).sum::<usize>() as f32 / xs.len() as f32;
-            v.push(Voice { stem: BREEZE, x: x0 as f32 + WIDE as f32 * 0.5, y: y - 6.0, loud: 0.10 * open, kind: Kind::Edge { rough, open } });
+            v.push(Voice { stem: BREEZE, x: x0 as f32 + WIDE as f32 * 0.5, y: y - 6.0, loud: 0.10 * open, kind: Kind::Edge { rough, open, moves: self.moves_between(x0 as f32, (x0 + WIDE) as f32) } });
+        }
+    }
+
+    fn moves_between(&self, left: f32, right: f32) -> f32 {
+        let parts: Vec<(usize, usize, f32)> = self.life.bodies.iter().enumerate().filter(|(_, b)| b.alive && b.walk.is_none())
+            .flat_map(|(who, b)| b.n.iter().enumerate().filter(|(_, n)| n.alive && n.air && (left..right).contains(&n.x)).map(move |(node, _)| (who, node, 1.0))).collect();
+        self.how_much_moves(&parts)
+    }
+
+    fn how_much_moves(&self, parts: &[(usize, usize, f32)]) -> f32 {
+        let speeds = if parts.is_empty() { vec![] } else { self.motion.mean_speeds(parts) };
+        let usual = speeds.iter().sum::<f32>() / speeds.len().max(1) as f32;
+        (usual / LEAF_SPEED_THAT_RUSTLES_LIKE_A_FRESH_BREEZE_METRES_PER_SECOND).min(1.0).sqrt()
+    }
+
+    fn breaks(&self, v: &mut Vec<Voice>) {
+        let mut near: BTreeMap<(usize, usize), Vec<Given>> = BTreeMap::new();
+        for e in self.given { near.entry((e.x.max(0.0) as usize / CELLS_ONE_VOICE_OF_STEPS_COVERS, e.y.max(0.0) as usize / CELLS_ONE_VOICE_OF_STEPS_COVERS)).or_default().push(*e); }
+        for given in near.into_values() {
+            let many = given.len() as f32;
+            let (x, y) = given.iter().fold((0.0, 0.0), |s, e| (s.0 + e.x / many, s.1 + e.y / many));
+            let loud = given.iter().map(|e| self.blow(e)).fold(0.0, f32::max);
+            v.push(Voice { stem: BREAKS, x, y, loud, kind: Kind::Breaks { given } });
+        }
+    }
+
+    fn blow(&self, e: &Given) -> f32 {
+        let m = metres_per_cell(self.g);
+        if matches!(e.what, Gives::Front { .. }) { return 0.2; }
+        (1.2 * (e.cells.max(0.0).sqrt() * m).powf(0.8) * (e.cells_per_second * m).max(0.05).sqrt()).min(0.8)
+    }
+
+    fn breaking(&self, e: &Given, o: &mut [f32], rng: &mut Rng) {
+        let wide_metres = e.cells.max(0.0).sqrt() * metres_per_cell(self.g);
+        let force = self.blow(e);
+        match e.what {
+            Gives::Rock { hard } => {
+                let thud = (95.0 * (wide_metres / 0.10).max(0.05).powf(-0.45)).clamp(32.0, 420.0);
+                ring(o, e.sec, force, thud, (2.6 / thud).min(0.08), 0.45, -0.15, rng);
+                ring(o, e.sec, 0.7 * force, (2.8 * thud).min(900.0), 1.6 / thud, 0.75, -0.10, rng);
+                for _ in 0..(8.0 + 50.0 * wide_metres).min(60.0) as usize {
+                    ring(o, e.sec + 0.6 * rng.unit().sq(), 0.60 * force * rng.unit().sq(), (420.0 + 700.0 * hard) * (0.5 + 1.2 * rng.unit()), 0.003 + 0.004 * rng.unit(), 0.95, 0.0, rng);
+                }
+            }
+            Gives::Front { .. } => {}
+            Gives::Fluid => {
+                const BUBBLES_FROM_ONE_CELL: f32 = 3.0;
+                const MOST_BUBBLES: f32 = 80.0;
+                const LOUDNESS_OF_ONE_AT_A_METRE_PER_SECOND: f32 = 0.13;
+                const SECONDS_IT_GOES_ON: f32 = 0.25;
+                let wanted = BUBBLES_FROM_ONE_CELL * e.cells.max(0.0);
+                let many = wanted.min(MOST_BUBBLES);
+                let one = LOUDNESS_OF_ONE_AT_A_METRE_PER_SECOND * (e.cells_per_second * metres_per_cell(self.g)).clamp(0.05, 4.0).sqrt() * (wanted / many.max(1e-6)).sqrt();
+                for _ in 0..many.round() as usize {
+                    let r = 0.0022 * (1.0 - 0.99 * rng.unit()).powf(-0.62).min(8.0);
+                    bubble(o, e.sec + SECONDS_IT_GOES_ON * rng.unit(), one * rng.unit().sq(), r, 0.04 + 0.10 * rng.unit(), rng);
+                }
+            }
+        }
+    }
+
+    fn front(&self, given: &[Given], seed: u64, o: &mut [f32]) {
+        const SECONDS_ONE_STEP_IS_HEARD: f32 = 0.22;
+        const SECONDS_A_STEP_TAKES_TO_RISE: f32 = 0.04;
+        const FRONT_OF_USUAL_SIZE: f32 = 0.22;
+        const THREAD_FILLED_IN_A_SECOND_AT_THAT_VOICE_METRES: f32 = 12.0;
+        const LOUDNESS_GROWS_WITH_WHAT_RUNS_OUT_TO_THE: f32 = 0.4;
+        let m = metres_per_cell(self.g);
+        let steps: Vec<(f32, f32, f32)> = given.iter().filter_map(|e| if let Gives::Front { full } = e.what { Some((e.sec, full.clamp(0.0, 1.0), (e.cells_per_second * m / THREAD_FILLED_IN_A_SECOND_AT_THAT_VOICE_METRES).clamp(0.0, 25.0).powf(LOUDNESS_GROWS_WITH_WHAT_RUNS_OUT_TO_THE))) } else { None }).collect();
+        if steps.is_empty() { return; }
+        let mut slow = Wander::new(seed ^ 0xF7, 1.1);
+        shaped(o, seed ^ 0xF6, Part::Low, 0.9, move |sec| {
+            let (mut near, mut full, mut much) = (0.0f32, 0.0f32, 0.0f32);
+            for (at, f, q) in &steps { let since = sec - at; let k = if since < 0.0 { 0.0 } else { (since / SECONDS_A_STEP_TAKES_TO_RISE).min(1.0) * (1.0 - since / SECONDS_ONE_STEP_IS_HEARD).max(0.0) }; near += k; full += k * f; much = much.max(k * q); }
+            let full = full / near.max(1e-6);
+            (FRONT_OF_USUAL_SIZE * full * much * (1.0 + 0.2 * slow.next()).max(0.2), 170.0 + 230.0 * full)
+        });
+    }
+
+    fn swims(&self, v: &mut Vec<Voice>) {
+        const SHORTEST_HEARD_METRES: f32 = 0.05;
+        let Some(shoals) = self.shoals else { return };
+        let m = metres_per_cell(self.g);
+        for (who, s) in shoals.at(0.5 * crate::wind::ROUND_SECONDS).iter().enumerate() {
+            let long_metres = shoals.each[who].long * m;
+            if long_metres > SHORTEST_HEARD_METRES && self.shown.share_in_view(s.x, s.y) > 0.0 { v.push(Voice { stem: SWIMS, x: s.x, y: s.y, loud: stroke_loudness(long_metres, s.vx.hypot(s.vy) * m), kind: Kind::Swim { who } }); }
+        }
+    }
+
+    fn swim(&self, ear: &Ear, voice: &Voice, who: usize, seed: u64, secs: f32, dry: &mut [[f32; 2]], wet: &mut [f32]) {
+        const LOOKS_A_SECOND: f32 = 15.0;
+        const SHARE_OF_LOUDNESS_LEFT_BETWEEN_STROKES: f32 = 0.12;
+        const SHARE_HEARD_ABOVE_THE_WATER: f32 = 0.4;
+        const HIGHEST_HEARD_ABOVE_THE_WATER_HZ: f32 = 1200.0;
+        let Some(shoals) = self.shoals else { return };
+        let (one, m) = (shoals.each[who], ear.m);
+        let line = &shoals.lines[one.line];
+        let long_metres = one.long * m;
+        let out_of_the_water = self.g.cell[spot(ear.x, ear.y)] != Cell::Water;
+        let track: Vec<(Heard, f32, f32)> = (0..=(secs * LOOKS_A_SECOND).ceil() as usize).map(|k| {
+            let s = shoals.at(k as f32 / LOOKS_A_SECOND)[who];
+            let mut h = self.reaches(ear, &Voice { x: s.x, y: s.y, ..voice.clone() });
+            let in_view = self.shown.share_in_view(s.x, s.y);
+            h = Heard { gain: in_view * h.gain, room: in_view * h.room, ..h };
+            if out_of_the_water { h = Heard { gain: SHARE_HEARD_ABOVE_THE_WATER * h.gain, room: SHARE_HEARD_ABOVE_THE_WATER * h.room, cut: h.cut.min(HIGHEST_HEARD_ABOVE_THE_WATER_HZ), ..h }; }
+            (h, s.vx.hypot(s.vy) * m, s.strokes)
+        }).collect();
+        let at = |sec: f32| { let k = (sec * LOOKS_A_SECOND).clamp(0.0, track.len() as f32 - 1.001); (track[k as usize], track[(k as usize + 1).min(track.len() - 1)], k.fract()) };
+        let tail_behind = TAU / line.wave_over_long();
+        let tone = (420.0 * (long_metres / 0.1).powf(-0.4)).clamp(60.0, 900.0);
+        let mut mono = vec![0.0f32; dry.len()];
+        shaped(&mut mono, seed, Part::Mid, 0.8, |sec| {
+            let (a, b, t) = at(sec);
+            let swept = (TAU * (a.2 + (b.2 - a.2) * t + one.luck) - tail_behind).cos().sq();
+            let stroke = SHARE_OF_LOUDNESS_LEFT_BETWEEN_STROKES + (1.0 - SHARE_OF_LOUDNESS_LEFT_BETWEEN_STROKES) * swept;
+            (stroke_loudness(long_metres, a.1 + (b.1 - a.1) * t) * stroke, tone * (0.8 + 0.5 * swept))
+        });
+        thin_above(&mut mono, track.iter().map(|k| k.0.cut).fold(f32::MAX, f32::min));
+        for (i, x) in mono.iter().enumerate() {
+            let (a, b, t) = at(i as f32 / RATE as f32);
+            let mix = |f: fn(&Heard) -> f32| f(&a.0) + (f(&b.0) - f(&a.0)) * t;
+            let (left, right) = sides(mix(|h| h.side));
+            let gain = mix(|h| h.gain);
+            dry[i][0] += x * left * gain;
+            dry[i][1] += x * right * gain;
+            wet[i] += x * mix(|h| h.room);
+        }
+    }
+
+    fn bubbles(&self, v: &mut Vec<Voice>) {
+        let Some(sea) = self.sea else { return };
+        let m = metres_per_cell(self.g);
+        let round = if self.wind.round_seconds > 0.0 { self.wind.round_seconds } else { crate::wind::ROUND_SECONDS };
+        for b in sea.bubbles.iter().filter(|b| b.to >= 2.0 && self.g.cell[spot(b.x, b.to - 1.5)] == Cell::Air) {
+            let (first, every) = b.first_and_every(round);
+            v.push(Voice { stem: BUBBLES, x: b.x, y: b.to - 1.0, loud: 0.035 * b.r / 0.3, kind: Kind::Pops { first: (first + b.seconds_to_the_top()).rem_euclid(every), every, radius: b.r * m } });
         }
     }
 
@@ -172,7 +386,11 @@ impl World<'_> {
                 } else if n.run > 0.0 { bare.add(2.0 * n.s * m, n.x, n.y, 2.0 * n.r * m, open, 0.0); }
             }
             let h = bare.mean();
-            if h.sum > 0.3 && b.t.stiff > 0.2 { v.push(Voice { stem: STALKS, x: h.x, y: h.y, loud: 0.035 * h.sum.sqrt() * h.b, kind: Kind::Stalk { thick: h.a, run: h.sum, open: h.b } }); }
+            if h.sum > 0.3 && b.t.stiff > 0.2 {
+                let parts: Vec<(usize, usize, f32)> = b.n.iter().enumerate().filter(|(_, n)| n.alive && n.air).map(|(node, _)| (who, node, 1.0)).collect();
+                let seen = air_heard_where(self.how_much_moves(&parts));
+                v.push(Voice { stem: STALKS, x: h.x, y: h.y, loud: 0.035 * seen * h.sum.sqrt() * h.b, kind: Kind::Stalk { thick: h.a, run: h.sum, open: h.b, seen } });
+            }
         }
         for i in 4 * W..N - W {
             if g.film[i] < 0.12 || g.cell[i - W] != Cell::Air || g.shut[i - W] > 0.6 { continue; }
@@ -242,11 +460,11 @@ impl World<'_> {
                 let (long, out) = ((x - a) as f32, (a == 0) as u8 + (x == W) as u8);
                 let open = (a..x).map(|q| 1.0 - g.shut[at(q, y - 1)]).sum::<f32>() / long;
                 if long < 5.0 || open < 0.15 { continue; }
-                let fetch = long * m + FETCH_PAST_VIEW_METRES * out as f32;
+                let fetch = long * m * (1.0 + out as f32);
                 let blow = (FRESH_BREEZE_METRES_PER_SECOND * 0.62 * self.wind.force * open).max(1e-3);
                 let deep = |q: usize| (0..H - y).take_while(|d| g.cell[at(q, y + d)] == Cell::Water).count() as f32;
                 let floor = (0..5).map(|k| deep(a + (x - a - 1) * k / 4)).fold(0.0, f32::max) * m;
-                let high = if self.wind.force > 0.0 { (0.0016 * blow * (fetch / pull).sqrt()).min(0.55 * floor.max(m)).min(0.045 * long * m * (1.0 + 60.0 * out as f32)) } else { 0.0 };
+                let high = if self.wind.force > 0.0 { (0.0016 * blow * (fetch / pull).sqrt()).min(0.55 * floor.max(m)).min(0.045 * long * m * (1.0 + out as f32)) } else { 0.0 };
                 if high < 5e-4 { continue; }
                 let every = (blow / (3.5 * pull) * (pull * fetch / blow.sq()).powf(0.33)).clamp(0.28, 9.0);
                 let loud = 0.75 * high.powf(0.62);
@@ -271,7 +489,8 @@ impl World<'_> {
             let run = &g.fall[from..line];
             let (fx, fy) = run[0];
             let near = (0..9).flat_map(|d| [at(fx.saturating_sub(d), fy), at((fx + d).min(W - 1), fy)]).map(|i| g.flux[i]).fold(0.0, f32::max);
-            let flow = (near * 140.0).clamp(0.0, 1.0) * (0.35 + 0.9 * g.land.wet);
+            let as_wide_as_drawn = (WIDTH_OF_FALLING_WATER_DRAWN_CELLS / (WIDTH_OF_A_FULL_FALL_OVER_THE_WIDTH_SHOWN * self.shown.wide)).min(1.0).sqrt();
+            let flow = (near * 140.0).clamp(0.0, 1.0) * (0.35 + 0.9 * g.land.wet) * as_wide_as_drawn;
             if flow <= 0.0 { continue; }
             let mut k = 0;
             while k < run.len() {
@@ -288,27 +507,11 @@ impl World<'_> {
 
     fn drops(&self, v: &mut Vec<Voice>) {
         let (g, m) = (self.g, metres_per_cell(self.g));
-        let mut best: BTreeMap<(usize, usize), (f32, usize)> = BTreeMap::new();
-        for i in 4 * W..N - 8 * W {
-            if !matches!(g.cell[i], Cell::Drip | Cell::Rock) || g.cell[i + W] != Cell::Air || !g.under[i + W] || g.cell[i + 3 * W] != Cell::Air { continue; }
-            let seep = (0..14).filter(|d| i >= d * W).map(|d| g.flux[i - d * W]).fold(0.0, f32::max) * 120.0 * if g.cell[i] == Cell::Drip { 1.6 } else { 0.5 };
-            if seep <= 0.02 { continue; }
-            let b = best.entry((i % W / 9, i / W / 9)).or_insert((0.0, i));
-            if seep > b.0 { *b = (seep, i); }
-        }
-        for (seep, i) in best.into_values() {
-            let fall = (1..H).take_while(|d| i + d * W < N - W && g.cell[i + d * W] == Cell::Air).count();
-            let end = i + (fall + 1) * W;
-            let drop = fall as f32 * m;
-            let every = (2.2 / (seep.min(2.0) * (0.25 + g.land.wet))).clamp(0.7, 26.0) * (0.7 + 0.6 * hash(g.seed ^ 0xD41, i as i64, 0));
-            let bead = 0.0011 + 0.0016 * hash(g.seed ^ 0xD42, i as i64, 0);
-            v.push(Voice { stem: DRIPS, x: (i % W) as f32, y: (end / W) as f32 - 1.0, loud: 0.17 * drop.min(4.0).sqrt() / every.sqrt(), kind: Kind::Drip { every, seen_landing_first: None, drop, pool: g.cell[end] == Cell::Water, hard: g.hard[end], bead } });
-        }
         for (n, e) in g.seep.exits.iter().enumerate() {
             let d = e.dripping(g.seed, n, self.wind.round_seconds, 9.8 * g.land.gravity() / m);
             let end = spot(e.x, e.floor + 1.0);
             let drop = (e.floor - e.ceiling) * m;
-            v.push(Voice { stem: DRIPS, x: e.x, y: e.floor - 1.0, loud: 0.17 * drop.min(4.0).sqrt() / d.wait.sqrt(), kind: Kind::Drip { every: d.wait, seen_landing_first: Some((d.falls - d.lead).rem_euclid(d.wait)), drop, pool: g.cell[end] == Cell::Water, hard: g.hard[end], bead: 0.0013 + 0.0016 * e.flow.min(1.0) } });
+            v.push(Voice { stem: DRIPS, x: e.x, y: e.floor - 1.0, loud: 0.17 * drop.min(4.0).sqrt() / d.wait.sqrt(), kind: Kind::Drip { every: d.wait, seen_landing_first: (d.falls - d.lead).rem_euclid(d.wait), drop, pool: g.cell[end] == Cell::Water, hard: g.hard[end], bead: 0.0013 + 0.0016 * e.flow.min(1.0) } });
         }
     }
 
@@ -320,8 +523,9 @@ impl World<'_> {
                 let n = &b.n[throb.heart];
                 let widest = b.n.iter().filter(|n| n.alive && n.air).map(|n| n.r).fold(0.0, f32::max);
                 if throb.swell * widest > LEAST_SWELL_SEEN_CELLS {
-                    let loud = (0.25 * (throb.swell * widest * m / 0.2).powf(0.7)).min(0.35);
-                    v.push(Voice { stem: PUMPS, x: n.x, y: n.y, loud, kind: Kind::Pump { hz: throb.hz, wide: widest * m, phase: who as f32 * 2.4 } });
+                    let close = (widest / (SHARE_OF_THE_WIDTH_SHOWN_AT_WHICH_A_BODY_IS_CLOSE * self.shown.wide)).min(1.0).sq();
+                    let loud = (0.25 * (throb.swell * widest * m / 0.2).powf(0.7)).min(0.35) * close.sqrt();
+                    v.push(Voice { stem: PUMPS, x: n.x, y: n.y, loud, kind: Kind::Pump { hz: throb.hz, wide: widest * m, phase: who as f32 * 2.4, close } });
                 }
             }
             if b.walk.is_some() { self.steps(b, v); continue; }
@@ -394,28 +598,12 @@ impl World<'_> {
         }
     }
 
-    fn grit(&self, v: &mut Vec<Voice>) {
-        let g = self.g;
-        let mut best: BTreeMap<(usize, usize), (f32, usize)> = BTreeMap::new();
-        for i in 6 * W..N - 6 * W {
-            if !g.solid(i) || i % W < 3 || i % W > W - 4 { continue; }
-            let hangs = (1..4).all(|d| g.cell[i + d * W] == Cell::Air) || [i - 1, i + 1].iter().any(|n| (0..5).all(|d| g.cell[n + d * W] == Cell::Air));
-            if !hangs { continue; }
-            let give = g.worked[i] * 1.5 + if g.cell[i] == Cell::Loose { 0.35 } else { 0.0 } + if g.k[i] > 0.03 { 0.20 } else { 0.0 } + 0.25 * g.matter(i).creep;
-            let b = best.entry((i % W / 36, i / W / 36)).or_insert((0.0, i));
-            let give = give * (0.4 + hash(g.seed ^ 0x617, i as i64, 1));
-            if give > b.0 { *b = (give, i); }
-        }
-        for (give, i) in best.into_values().filter(|b| b.0 > 0.1) {
-            v.push(Voice { stem: GRIT, x: (i % W) as f32, y: (i / W) as f32, loud: 0.07 * give.min(1.5), kind: Kind::Grit { hard: g.hard[i], every: 7.0 / give.min(1.5), many: 3.0 + 26.0 * give.min(1.5) * hash(g.seed ^ 0x618, i as i64, 0) } });
-        }
-    }
-
     pub fn place(&self, v: &[Voice], like: Option<usize>) -> (f32, f32) {
         let (g, m) = (self.g, metres_per_cell(self.g));
-        let mut best = (-1.0f32, (W as f32 * 0.5, H as f32 * 0.3));
+        let mut best = (-1.0f32, (self.shown.left + self.shown.wide * 0.5, self.shown.top + self.shown.high * 0.3));
         for y in (14..H - 14).step_by(9) { for x in (24..W - 24).step_by(9) {
             let i = at(x, y);
+            if !self.shown.holds(x as f32, y as f32) { continue; }
             if g.cell[i] != Cell::Air || [i - 6, i + 6, i - 6 * W, i + 6 * W].iter().any(|n| g.cell[*n] != Cell::Air) { continue; }
             if !(8..56).any(|d| i + d * W < N && g.cell[i + d * W] != Cell::Air) { continue; }
             let mut got = [0.0f32; STEMS.len()];
@@ -449,11 +637,12 @@ impl World<'_> {
     fn play(&self, v: &Voice, seed: u64, secs: f32, o: &mut [f32]) {
         let mut rng = Rng::new(seed);
         match v.kind.clone() {
-            Kind::Edge { rough, open } => {
+            Kind::Edge { rough, open, moves } => {
+                let (steady, seen) = (1.0 - (1.0 - SHARE_OF_WIND_HEARD_AS_STEADY) * moves, air_heard_where(moves));
                 let wide = 0.0095 - 0.0050 * rough.min(1.0);
                 for (k, up, level, q) in [(0u64, 1.0, 0.085, 3.0), (1, 2.3, 0.110, 9.0), (2, 4.1, 0.075, 14.0), (3, 7.3, 0.026, 20.0)] {
-                    let (mut heard, mut felt) = (self.gust(seed, v.x, open, SHARE_OF_WIND_HEARD_AS_STEADY), self.gust(seed, v.x, open, SHARE_OF_WIND_PITCH_THAT_HOLDS_STILL));
-                    let level = level * self.strength_beside_a_fresh_breeze(k as f32);
+                    let (mut heard, mut felt) = (self.gust(seed, v.x, open, steady), self.gust(seed, v.x, open, SHARE_OF_WIND_PITCH_THAT_HOLDS_STILL));
+                    let level = level * seen * self.strength_beside_a_fresh_breeze(k as f32);
                     howl(o, seed ^ 0xE0 ^ k, q, |s| (level * rough.sqrt() * heard(s).powf(1.1).min(2.0), up * (60.0 + 0.2 * FRESH_BREEZE_METRES_PER_SECOND * felt(s) / wide)));
                 }
             }
@@ -461,32 +650,32 @@ impl World<'_> {
                 let shaken = |sec: f32| speed_at(&speeds, sec) / LEAF_SPEED_THAT_RUSTLES_LIKE_A_FRESH_BREEZE_METRES_PER_SECOND;
                 let hz = 3600.0 * (long / 0.03).powf(-0.52);
                 let level = 0.045 * mass.sqrt();
+                let (smooth, most, each) = (SHARE_OF_LEAF_SOUND_THAT_IS_SMOOTH, most_leaf_contacts_a_second(mass, long, dry), ONE_CONTACT_IS_LOUDER_WHEN_FEW_SOUND_BY);
                 let lag = 1.0 - (-(SAMPLES_PER_LOOK as f32) / RATE as f32 / (0.05 + 0.9 * long.sqrt() * 0.4)).exp();
                 for (k, up, part, q) in [(0u64, 1.0, 0.75, 0.9), (1, 2.2, 0.20, 0.8), (2, 0.40, 0.30, 0.8)] {
                     let (mut air, mut held) = (self.air(seed ^ k << 8, v.x, open), 0.0f32);
                     let (mut stir, mut lull) = (Wander::new(seed ^ 0x5E ^ k, 8.0), Wander::new(seed ^ 0x5F, 1.1));
                     shaped(o, seed ^ 0x1E ^ k, Part::Mid, q, |s| {
                         held += (air(s) - held) * lag;
-                        let blown = SHARE_OF_LEAF_SOUND_WITH_NO_BRANCH_MOVING * held + shaken(s);
+                        let blown = shaken(s);
                         let u = blown.sq() / (1.0 + 0.35 * blown) * (0.16 * stir.next() + 0.08 * lull.next()).exp();
-                        (SHARE_OF_LEAF_SOUND_THAT_IS_SMOOTH * part * level * u, up * hz * (0.75 + 0.35 * held.min(1.6)))
+                        (smooth * part * level * u, up * hz * (0.75 + 0.35 * held.min(1.6)))
                     });
                 }
-                let most = (90.0 * mass.sqrt() * (0.25 + dry)).min(500.0);
                 let mut t = wait(&mut rng, most);
                 while t < secs {
-                    let u = (SHARE_OF_LEAF_SOUND_WITH_NO_BRANCH_MOVING * self.wind.at(v.x, t) * open + shaken(t)).sq().min(2.2) / 2.2;
+                    let u = share_of_leaf_contacts_made(shaken(t));
                     if rng.unit() < u {
                         let near = rng.unit().cube();
-                        ring(o, t, level * (0.2 + 2.6 * near) * (0.5 + u), hz * (0.45 + 1.9 * rng.unit()), 0.0012 + 0.011 * rng.unit().sq() * (long / 0.03).sqrt().min(3.0), 0.85, 0.0, &mut rng);
+                        ring(o, t, each * level * (0.2 + 2.6 * near) * (0.5 + u), hz * (0.45 + 1.9 * rng.unit()), 0.0012 + 0.011 * rng.unit().sq() * (long / 0.03).sqrt().min(3.0), 0.85, 0.0, &mut rng);
                     }
                     t += wait(&mut rng, most);
                 }
             }
-            Kind::Stalk { thick, run, open } => {
+            Kind::Stalk { thick, run, open, seen } => {
                 let mut air = self.air(seed, v.x, open);
                 let strength = self.strength_beside_a_fresh_breeze(0.0);
-                shaped(o, seed ^ 0x57, Part::Mid, 2.2, |s| { let u = air(s); (0.030 * strength * run.min(60.0).sqrt() * u.powf(1.2).min(2.0), 0.2 * FRESH_BREEZE_METRES_PER_SECOND * u / thick.max(0.002)) });
+                shaped(o, seed ^ 0x57, Part::Mid, 2.2, |s| { let u = air(s); (0.030 * seen * strength * run.min(60.0).sqrt() * u.powf(1.2).min(2.0), 0.2 * FRESH_BREEZE_METRES_PER_SECOND * u / thick.max(0.002)) });
             }
             Kind::Mouth { hz, wide, open, sharp } => {
                 for (k, f) in hz.into_iter().enumerate().filter(|(_, f)| (48.0..3800.0).contains(f)) {
@@ -518,7 +707,7 @@ impl World<'_> {
             }
             Kind::Drip { every, seen_landing_first, drop, pool, hard, bead } => {
                 let hit = (0.30 * drop.min(4.0).sqrt() * (bead / 0.002)).min(0.8);
-                let mut t = seen_landing_first.unwrap_or(every * rng.unit());
+                let mut t = seen_landing_first;
                 while t < secs {
                     let k = hit * (0.55 + 0.6 * rng.unit());
                     if pool {
@@ -533,10 +722,10 @@ impl World<'_> {
                         ring(o, t, 0.5 * k, (900.0 + 2300.0 * hard) * (0.8 + 0.4 * rng.unit()), 0.0016 + 0.002 * hard, 0.7, 0.0, &mut rng);
                         for _ in 0..(3.0 + 6.0 * rng.unit()) as usize { ring(o, t + 0.004 + 0.045 * rng.unit().sq(), 0.11 * k * rng.unit(), 2400.0 + 5200.0 * rng.unit(), 0.0009 + 0.002 * rng.unit(), 0.75, 0.0, &mut rng); }
                     }
-                    t += every * if seen_landing_first.is_some() { 1.0 } else { (0.86 + 0.28 * rng.unit()) * if rng.unit() < 0.07 { 1.0 + rng.unit() } else { 1.0 } };
+                    t += every;
                 }
             }
-            Kind::Pump { hz, wide, phase } => {
+            Kind::Pump { hz, wide, phase, close } => {
                 let mut t = ((0.25 - phase / TAU).rem_euclid(1.0)) / hz;
                 let tone = (46.0 * (wide / 0.12).powf(-0.40)).clamp(32.0, 190.0);
                 while t < secs {
@@ -547,12 +736,17 @@ impl World<'_> {
                     }
                     for squeezed in 0..3 {
                         let r = (wide * (0.035 + 0.05 * rng.unit())).clamp(0.0022, 0.012);
-                        bubble(o, t + 0.03 + 0.045 * squeezed as f32 + 0.02 * rng.unit(), 0.5 * k * (0.5 + 0.5 * rng.unit()), r, 0.16, &mut rng);
+                        bubble(o, t + 0.03 + 0.045 * squeezed as f32 + 0.02 * rng.unit(), 0.5 * close * k * (0.5 + 0.5 * rng.unit()), r, 0.16, &mut rng);
                     }
                     t += 1.0 / hz;
                 }
             }
             Kind::Steps { steps } => for s in &steps { self.step(s, o, &mut rng); },
+            Kind::Breaks { given } => { for e in &given { self.breaking(e, o, &mut rng); } self.front(&given, seed, o); }
+            Kind::Pops { first, every, radius } => {
+                let mut t = first;
+                while t < secs { bubble(o, t, v.loud * (0.6 + 0.5 * rng.unit()), radius, 0.12 + 0.10 * rng.unit(), &mut rng); t += every; }
+            }
             Kind::Rub { s, loose, speeds } => {
                 const MOST_GRAINS_PER_SECOND: f32 = 160.0;
                 const SPEED_OF_A_FULL_RUB_METRES_PER_SECOND: f32 = 0.25;
@@ -584,18 +778,7 @@ impl World<'_> {
                     (wound, give) = (0.0, 0.5 + 1.8 * rng.unit());
                 }
             }
-            Kind::Grit { hard, every, many } => {
-                let mut t = wait(&mut rng, 1.0 / every);
-                while t < secs {
-                    let long = 0.08 + 0.9 * rng.unit().sq();
-                    for _ in 0..(1.0 + many * rng.unit().sq()) as usize {
-                        let far = rng.unit();
-                        ring(o, t + long * far, v.loud * (1.2 - far) * (0.15 + 2.2 * rng.unit().cube()), (1000.0 + 3300.0 * hard) * (0.4 + 1.3 * rng.unit()), 0.0010 + 0.0040 * rng.unit().sq(), 0.75, 0.0, &mut rng);
-                    }
-                    t += wait(&mut rng, 1.0 / every);
-                }
-            }
-            Kind::Wing { .. } => {}
+            Kind::Wing { .. } | Kind::Swim { .. } => {}
             Kind::Rain { onto, rain, wide_metres } => {
                 let (hz, spread, near_share, dies_seconds) = match onto {
                     Onto::Pool => (5200.0, 0.5, 0.8, 0.0),
@@ -681,14 +864,14 @@ impl World<'_> {
         let tone = (beat / 70.0).powf(1.2).min(1.0);
         for (b, from) in (0..dry.len()).step_by(SAMPLES_PER_LOOK).enumerate() {
             let p = &track[b.min(track.len() - 1)];
-            let h: Heard = ear.hear(p.x, p.y);
+            let h: Heard = self.from_where_the_camera_stands(ear, ear.hear(p.x, p.y));
             let d = (p.x - ear.x).hypot(p.y - ear.y).max(4.0);
             let toward = -((p.x - ear.x) * p.vx + (p.y - ear.y) * p.vy) / d * m;
             let was = &track[b.saturating_sub(1).min(track.len() - 1)];
             let turn = (p.vx - was.vx).hypot(p.vy - was.vy) * m * RATE as f32 / SAMPLES_PER_LOOK as f32;
             hard += ((turn / 5.0).min(1.5) - hard) * c;
             let work = 0.95 + 0.12 * hard + 0.13 * (-p.vy * m).clamp(-1.0, 1.0) + 0.10 * (p.vx.hypot(p.vy) * m).min(2.5);
-            let aim = [h.gain * p.up * (1.0 + h.far) / (SOURCE_WIDTH_METRES[WINGS] + h.far), h.side, h.cut, h.room * p.up];
+            let aim = [h.gain * p.up * (1.0 + h.far) / (SORTS[WINGS].source_width_metres + h.far), h.side, h.cut, h.room * p.up];
             if now.is_none() { soft = aim; }
             for k in 0..4 { soft[k] += (aim[k] - soft[k]) * c; }
             let hz = beat * own * work * (0.75 + 0.25 * p.up) * (1.0 + toward / 343.0) * (1.0 + 0.030 * stray.next() + 0.008 * shake.next());
@@ -719,38 +902,75 @@ impl World<'_> {
         }
     }
 
+    fn sight(&self, v: &Voice) -> Sight {
+        if matches!(v.kind, Kind::Edge { .. }) { Sight::Air } else if self.shown.holds(v.x, v.y) { Sight::Drawn } else { Sight::Unseen }
+    }
+
+    fn from_where_the_camera_stands(&self, ear: &Ear, h: Heard) -> Heard {
+        let back = (THE_CAMERA_STANDS_BACK_BY_THIS_SHARE_OF_THE_WIDTH_SHOWN * self.shown.wide * ear.m).min(FARTHEST_THE_CAMERA_STANDS_METRES);
+        let far = h.far.hypot(back);
+        Heard { far, gain: LOUDER_BECAUSE_THE_LISTENER_STANDS_BACK * h.gain * (1.0 + h.far) / (1.0 + far), ..h }
+    }
+
+    fn reaches(&self, ear: &Ear, v: &Voice) -> Heard { self.from_where_the_camera_stands(ear, self.reaches_a_listener_inside(ear, v)) }
+
+    fn reaches_a_listener_inside(&self, ear: &Ear, v: &Voice) -> Heard {
+        let h = ear.hear(v.x, v.y);
+        let off = Heard { gain: SHARE_HEARD_OF_WHAT_IS_OFF_THE_SCREEN * h.gain, room: SHARE_HEARD_OF_WHAT_IS_OFF_THE_SCREEN * h.room, ..h };
+        let seen = self.shown.share_in_view(v.x, v.y);
+        if seen <= 0.0 { return off; }
+        let straight = (v.x - ear.x).hypot(v.y - ear.y) * ear.m;
+        let seen_to_happen = matches!(v.kind, Kind::Drip { .. } | Kind::Steps { .. } | Kind::Breaks { .. } | Kind::Pops { .. });
+        let far = if !seen_to_happen { straight } else { straight.min(FARTHEST_A_THING_ON_SCREEN_SOUNDS_OVER_THE_WIDTH_SHOWN * self.shown.wide * ear.m).min(FARTHEST_THE_CAMERA_STANDS_METRES) };
+        let side = (v.x - self.shown.left - 0.5 * self.shown.wide) / (0.6 * self.shown.wide);
+        let on = Heard { far, gain: 1.0 / (1.0 + far), cut: 20_000.0 / (1.0 + far / 45.0), side: side.clamp(-0.92, 0.92), room: 1.0 / (1.0 + (far / (4.0 * ear.room.free_metres)).sq()) };
+        let between = |a: f32, b: f32| a + (b - a) * seen;
+        Heard { far: between(off.far, on.far), gain: between(off.gain, on.gain), cut: between(off.cut, on.cut), side: between(off.side, on.side), room: between(off.room, on.room) }
+    }
+
     pub fn choose(&self, ear: &Ear, v: &[Voice]) -> Vec<(Voice, Heard)> {
-        let mut near: Vec<(Voice, Heard)> = v.iter().map(|v| { let mut h = ear.hear(v.x, v.y); h.gain *= (1.0 + h.far) / (SOURCE_WIDTH_METRES[v.stem] + h.far); (v.clone(), h) }).collect();
+        let mut near: Vec<(Voice, Heard)> = v.iter().map(|v| { let mut h = self.reaches(ear, v); h.gain *= (1.0 + h.far) / (SORTS[v.stem].source_width_metres + h.far); (v.clone(), h) }).collect();
         let worth = |p: &(Voice, Heard)| p.0.loud * (p.1.gain + 0.3 * p.1.room * ear.room.back) * (p.1.cut / 2500.0).min(1.0);
         near.sort_by(|a, b| worth(b).total_cmp(&worth(a)));
-        let mut left = MOST_VOICES_PER_STEM;
-        near.retain(|p| { let ok = left[p.0.stem] > 0 && worth(p) > 2e-6; if ok { left[p.0.stem] -= 1; } ok });
+        let mut left = SORTS.each_ref().map(|s| s.most_voices);
+        let mut left_off_screen = [MOST_VOICES_PER_STEM_OFF_THE_SCREEN; STEMS.len()];
+        near.retain(|p| {
+            if !self.shown.holds(p.0.x, p.0.y) { if left_off_screen[p.0.stem] == 0 { return false; } left_off_screen[p.0.stem] -= 1; }
+            let ok = left[p.0.stem] > 0 && worth(p) > 2e-6; if ok { left[p.0.stem] -= 1; } ok });
         near.sort_by_key(|p| p.0.stem);
         near
     }
 
+    fn seed_of(&self, v: &Voice) -> u64 { crate::rng::mix(self.g.seed ^ (v.stem as u64) << 40 ^ (v.x * 8.0) as u64 ^ ((v.y * 8.0) as u64) << 20) }
+
     pub fn takes(&self, ear: &Ear, near: &[(Voice, Heard)], secs: f32) -> Vec<Take> {
         let n = (secs * RATE as f32) as usize;
-        let mut stems: Vec<Take> = STEMS.iter().map(|_| Take { dry: vec![[0.0; 2]; n], wet: vec![0.0; n] }).collect();
+        let mut stems: Vec<Take> = STEMS.iter().map(|_| Take { dry: vec![[0.0; 2]; n], wet: vec![0.0; n], shares: vec![] }).collect();
         let seen: Vec<Vec<crate::fly::Seen>> = if near.iter().any(|p| p.0.stem == WINGS) { (0..n / SAMPLES_PER_LOOK + 1).map(|b| self.flight.at((b * SAMPLES_PER_LOOK) as f32 / RATE as f32)).collect() } else { vec![] };
         let one = |p: &(Voice, Heard)| {
             let (v, h) = p;
-            let seed = crate::rng::mix(self.g.seed ^ (v.stem as u64) << 40 ^ (v.x * 8.0) as u64 ^ ((v.y * 8.0) as u64) << 20);
+            let seed = self.seed_of(v);
             let (mut dry, mut wet) = (vec![[0.0f32; 2]; n], vec![0.0f32; n]);
             if let Kind::Wing { who } = v.kind {
                 let track: Vec<_> = seen.iter().map(|s| s[who]).collect();
                 self.wing(ear, who, seed ^ who as u64, &track, &mut dry, &mut wet);
+            } else if let Kind::Swim { who } = v.kind {
+                self.swim(ear, v, who, seed ^ who as u64, secs, &mut dry, &mut wet);
             } else {
                 let mut mono = vec![0.0f32; n];
                 self.play(v, seed, secs, &mut mono);
                 ear.put(&mut mono, h, &mut dry, &mut wet);
             }
-            (v.stem, dry, wet)
+            let back = ear.room.back.sq();
+            let power = dry.iter().zip(&wet).map(|(d, w)| 0.5 * (d[0].sq() + d[1].sq()) + back * w.sq()).sum::<f32>() / n.max(1) as f32;
+            (Share { stem: v.stem, x: v.x, y: v.y, metres: (v.x - ear.x).hypot(v.y - ear.y) * ear.m, power, sight: self.sight(v) }, dry, wet)
         };
         let one = &one;
         for batch in near.chunks(LANES) {
             let done: Vec<_> = std::thread::scope(|t| batch.iter().map(|p| t.spawn(move || one(p))).collect::<Vec<_>>().into_iter().map(|h| h.join().expect("voice")).collect());
-            for (k, dry, wet) in done {
+            for (share, dry, wet) in done {
+                let k = share.stem;
+                stems[k].shares.push(share);
                 for (a, b) in stems[k].dry.iter_mut().zip(&dry) { a[0] += b[0]; a[1] += b[1]; }
                 for (a, b) in stems[k].wet.iter_mut().zip(&wet) { *a += b; }
             }
@@ -772,22 +992,127 @@ impl World<'_> {
                 }
                 k => format!("{k:.3?}"),
             };
+            if k == DRIPS { for (v, _) in of.iter().take(5) { if let Kind::Drip { every, seen_landing_first: first, pool, .. } = v.kind { o += &format!("\n    a drop lands at {:.0},{:.0} first at {first:.2} s, then every {every:.2} s, on {}", v.x, v.y, if pool { "water" } else { "ground" }); } } }
             o += &format!("\n    {name}: {} voices, loudest {:.1} m off, cut {:.0} Hz: {what}", of.len(), ((v.x - ear.x).hypot(v.y - ear.y)) * ear.m, h.cut);
         }
         o
     }
 }
 
+fn stroke_loudness(long_metres: f32, metres_per_second: f32) -> f32 { (0.06 * long_metres.powf(0.7) * metres_per_second.max(0.0).sqrt()).min(0.35) }
+
+fn thin_above(x: &mut [f32], hz: f32) {
+    let c = 1.0 - (-TAU * hz.clamp(40.0, 20_000.0) / RATE as f32).exp();
+    let (mut one, mut two) = (0.0f32, 0.0f32);
+    for v in x.iter_mut() { one += (*v - one) * c; two += (one - two) * c; *v = two; }
+}
+
 fn wing_level(s: f32, m: f32) -> f32 { (0.0032 * (s * m / 0.03).powf(1.1)).min(0.019) }
+
+fn most_leaf_contacts_a_second(mass: f32, long: f32, dry: f32) -> f32 {
+    let wanted = 30.0 * mass.sqrt() * (0.25 + dry) / (long / 0.03).sqrt().max(0.3);
+    wanted / (1.0 + wanted / MOST_LEAF_CONTACTS_TOLD_APART_IN_A_SECOND)
+}
+
+fn share_of_leaf_contacts_made(over_a_fresh_breeze: f32) -> f32 { over_a_fresh_breeze.sq().min(2.2) / 2.2 }
+
+pub fn tell_shares(takes: &[Take]) -> String {
+    let mut all: Vec<Share> = takes.iter().flat_map(|t| t.shares.iter().copied()).collect();
+    all.sort_by(|a, b| b.power.total_cmp(&a.power));
+    let whole = all.iter().map(|s| s.power).sum::<f32>().max(1e-12);
+    let of = |sight: Sight| 100.0 * all.iter().filter(|s| s.sight == sight).map(|s| s.power).fold(0.0, |a, b| a + b) / whole;
+    let mut o = format!("{:.0}% of the loudness from things drawn on screen, {:.0}% from the wind itself, {:.0}% from things not seen", of(Sight::Drawn), of(Sight::Air), of(Sight::Unseen));
+    for s in all.iter().take(14) { o += &format!("\n    {:.1}% {} at {:.0},{:.0}, {:.1} m off, {:?}", 100.0 * s.power / whole, STEMS[s.stem], s.x, s.y, s.metres, s.sight); }
+    o
+}
 
 pub fn arrive(ear: &Ear, takes: &[Take], seed: u64) -> Vec<Vec<[f32; 2]>> {
     let clap = ear.room.clap(seed);
-    takes.iter().map(|t| {
-        let back = [answer(&t.wet, &clap[0]), answer(&t.wet, &clap[1])];
-        let mut side = [0, 1].map(|s| t.dry.iter().zip(&back[s]).map(|(d, b)| d[s] + b).collect::<Vec<f32>>());
-        side.iter_mut().for_each(|s| thin(s, 28.0));
-        side[0].iter().zip(&side[1]).map(|(l, r)| [*l, *r]).collect()
-    }).collect()
+    let sig_len = takes.iter().map(|t| t.wet.len()).max().unwrap_or(0);
+    let reverb = crate::tone::StereoReverb::new(&clap, sig_len);
+    takes.iter().map(|t| arrive_one(reverb.as_ref(), t)).collect()
+}
+
+fn arrive_one(reverb: Option<&crate::tone::StereoReverb>, t: &Take) -> Vec<[f32; 2]> {
+    let mut back = match reverb {
+        Some(r) => r.convolve(&t.wet),
+        None => [vec![0.0; t.wet.len()], vec![0.0; t.wet.len()]],
+    };
+    for (s, ch) in back.iter_mut().enumerate() {
+        for (b, d) in ch.iter_mut().zip(&t.dry) { *b += d[s]; }
+        thin(ch, 28.0);
+    }
+    back[0].iter().zip(&back[1]).map(|(l, r)| [*l, *r]).collect()
+}
+
+fn loudest_moments(x: &[[f32; 2]]) -> f32 {
+    const BLOCK: usize = RATE / 50;
+    const SHARE_OF_THE_TIME: f32 = 0.05;
+    let mut power: Vec<f32> = x.chunks(BLOCK).map(|b| b.iter().map(|v| v[0] * v[0] + v[1] * v[1]).sum::<f32>() / (2 * b.len()) as f32).collect();
+    power.sort_by(|a, b| b.total_cmp(a));
+    let many = ((power.len() as f32 * SHARE_OF_THE_TIME) as usize).max(1).min(power.len());
+    (power[..many].iter().sum::<f32>() / many.max(1) as f32).sqrt()
+}
+
+pub fn balance(parts: &mut [Vec<[f32; 2]>], takes: &[Take]) {
+    const LEAST_HEARD: f32 = 1e-6;
+    let whole = |parts: &[Vec<[f32; 2]>]| parts.iter().map(|p| loudness(p).sq()).sum::<f32>().sqrt();
+    let before = whole(parts);
+    let loud: Vec<f32> = parts.iter().map(|p| loudest_moments(p)).collect();
+    let heard: Vec<f32> = loud.iter().filter(|l| **l > LEAST_HEARD).map(|l| l.ln()).collect();
+    if heard.len() < 2 { return; }
+    let middle = (heard.iter().sum::<f32>() / heard.len() as f32).exp();
+    for (k, part) in parts.iter_mut().enumerate().filter(|(k, _)| loud[*k] > LEAST_HEARD) {
+        let of = |drawn: bool| takes[k].shares.iter().filter(|s| (s.sight == Sight::Drawn) == drawn).map(|s| s.power).fold(0.0, |a, b| a + b);
+        let toward_the_others = (middle / loud[k]).powf(SHARE_OF_A_LOUDNESS_GAP_BETWEEN_SORTS_CLOSED);
+        let gain = if of(true) <= of(false) { toward_the_others.min(1.0) } else if NEVER_LIFTED_AS_NO_ONE_SEES_THEM_SOUND.contains(&k) { toward_the_others.min(1.0) } else if k == BREAKS { toward_the_others.max(1.0) } else { toward_the_others };
+        let gain = gain * if HEARD_ONLY_AS_SEPARATE_EVENTS.contains(&k) { WHAT_IS_SEEN_TO_HAPPEN_STANDS_OUT_BY } else { 1.0 };
+        part.iter_mut().for_each(|v| { v[0] *= gain; v[1] *= gain; });
+    }
+    let same = before / whole(parts).max(1e-9);
+    parts.iter_mut().flatten().for_each(|v| { v[0] *= same; v[1] *= same; });
+}
+
+pub fn hold_swimmers_under_the_water(parts: &mut [Vec<[f32; 2]>], takes: &[Take]) {
+    const STEPS_A_SECOND: usize = 4;
+    const STEP: usize = RATE / STEPS_A_SECOND;
+    const PIECE_STEPS: usize = 2 * STEPS_A_SECOND;
+    const STEPS_EACH_SIDE: usize = 3 * STEPS_A_SECOND;
+    const GLIDE_STEPS_EACH_SIDE: usize = STEPS_A_SECOND;
+    let power = |stem: usize| -> Vec<f32> { parts[stem].chunks(STEP).map(|c| c.iter().map(|v| v[0].sq() + v[1].sq()).sum::<f32>() / (2 * c.len()) as f32).collect() };
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+    let swimmers = power(SWIMS);
+    let many = swimmers.len();
+    if many == 0 { return; }
+    let around = |step: usize, reach: usize| step.saturating_sub(reach)..(step + reach + 1).min(many);
+    let seen_share = |stem: usize| {
+        let of = |seen_only: bool| takes[stem].shares.iter().filter(|s| !seen_only || s.sight == Sight::Drawn).map(|s| s.power).fold(0.0, |a, b| a + b);
+        of(true) / of(false).max(1e-12)
+    };
+    let water: Vec<Vec<f32>> = WATER_SOUNDS.iter().map(|&stem| {
+        let (each, seen) = (power(stem), seen_share(stem));
+        let pieces: Vec<f32> = each.windows(PIECE_STEPS.min(many)).map(|p| seen * mean(p)).collect();
+        (0..many).map(|step| {
+            let first = step.saturating_sub(STEPS_EACH_SIDE + PIECE_STEPS / 2).min(pieces.len() - 1);
+            let last = (step + STEPS_EACH_SIDE).saturating_sub(PIECE_STEPS / 2).clamp(first, pieces.len() - 1);
+            let mut near = pieces[first..=last].to_vec();
+            near.sort_by(f32::total_cmp);
+            near[near.len() / 2].sqrt()
+        }).collect()
+    }).collect();
+    let held: Vec<f32> = (0..many).map(|step| {
+        let loudest = water.iter().map(|w| w[step]).fold(0.0, f32::max);
+        let most = (SWIMMERS_OVER_THE_LOUDEST_WATER_SEEN * loudest).max(LOUDEST_SWIMMERS_WITH_NO_WATER_HEARD);
+        (most / mean(&swimmers[around(step, STEPS_EACH_SIDE)]).sqrt().max(1e-9)).min(1.0)
+    }).collect();
+    let gliding: Vec<f32> = (0..many).map(|step| mean(&held[around(step, GLIDE_STEPS_EACH_SIDE)])).collect();
+    for (i, v) in parts[SWIMS].iter_mut().enumerate() {
+        let at = (i as f32 / STEP as f32 - 0.5).clamp(0.0, (many - 1) as f32);
+        let (from, to) = (gliding[at as usize], gliding[(at as usize + 1).min(many - 1)]);
+        let gain = from + (to - from) * at.fract();
+        v[0] *= gain;
+        v[1] *= gain;
+    }
 }
 
 pub fn level(x: &[[f32; 2]]) -> f32 {
@@ -795,22 +1120,27 @@ pub fn level(x: &[[f32; 2]]) -> f32 {
     if l < 1e-7 { 0.0 } else { (LOUDNESS_A_FRESH_BREEZE_PLACE_IS_PLAYED_AT / l * (l / LOUDNESS_OF_A_FRESH_BREEZE_PLACE).powf(SHARE_OF_QUIET_THAT_STAYS_QUIET)).min(60.0) }
 }
 
-pub fn finish(x: &[[f32; 2]], gain: f32) -> Vec<[f32; 2]> {
+pub fn finish(x: &[[f32; 2]], gain: f32) -> Vec<[f32; 2]> { finish_as_part_of(x, x, gain) }
+
+pub fn finish_as_part_of(whole: &[[f32; 2]], x: &[[f32; 2]], gain: f32) -> Vec<[f32; 2]> {
     let n = x.len();
     let (a, z) = ((RATE * 2 / 5).min(n / 4) as f32, (RATE * 6 / 5).min(n / 3) as f32);
     let ease = |t: f32| { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
-    let mut o: Vec<[f32; 2]> = x.iter().enumerate().map(|(i, v)| { let e = gain * ease(i as f32 / a) * ease((n - 1 - i) as f32 / z); [v[0] * e, v[1] * e] }).collect();
-    ease_sudden_swells(&mut o);
+    let faded = |x: &[[f32; 2]]| -> Vec<[f32; 2]> { x.iter().enumerate().map(|(i, v)| { let e = gain * ease(i as f32 / a) * ease((n - 1 - i) as f32 / z); [v[0] * e, v[1] * e] }).collect() };
+    let mut o = faded(x);
+    let eased = ease_of_sudden_swells(&faded(whole));
+    turn_down(&mut o, &eased);
     hold(&mut o, 0.84);
     o
 }
 
-fn ease_sudden_swells(o: &mut [[f32; 2]]) {
-    const BLOCK: usize = RATE / 50;
+const BLOCK: usize = RATE / 50;
+
+fn ease_of_sudden_swells(o: &[[f32; 2]]) -> Vec<f32> {
     const BLOCKS_HEARD_AHEAD: usize = 4;
     const LET_GO_PER_BLOCK: f32 = 0.94;
     let loud: Vec<f32> = o.chunks(BLOCK).map(|b| (b.iter().map(|v| v[0] * v[0] + v[1] * v[1]).sum::<f32>() / (2 * b.len()) as f32).sqrt()).collect();
-    if loud.len() < 3 { return; }
+    if loud.len() < 3 { return vec![1.0; loud.len().max(1)]; }
     let mut heard = vec![0.0f32; loud.len()];
     let mut held = 0.0f32;
     for k in 0..loud.len() {
@@ -821,7 +1151,10 @@ fn ease_sudden_swells(o: &mut [[f32; 2]]) {
     let mut sorted = heard.clone();
     sorted.sort_by(f32::total_cmp);
     let calm = LOUDER_THAN_USUAL_BEFORE_THE_EAR_EASES * sorted[sorted.len() / 2].max(1e-6);
-    let eased: Vec<f32> = heard.iter().map(|h| (calm / h.max(calm)).powf(SHARE_OF_A_SUDDEN_SWELL_EASED)).collect();
+    heard.iter().map(|h| (calm / h.max(calm)).powf(SHARE_OF_A_SUDDEN_SWELL_EASED)).collect()
+}
+
+fn turn_down(o: &mut [[f32; 2]], eased: &[f32]) {
     for (i, v) in o.iter_mut().enumerate() {
         let at = (i as f32 / BLOCK as f32 - 0.5).clamp(0.0, (eased.len() - 1) as f32);
         let (k, t) = (at as usize, at.fract());
@@ -833,13 +1166,18 @@ fn ease_sudden_swells(o: &mut [[f32; 2]]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{history, land, law};
+    use crate::{land, law};
 
     fn grown(seed: u64) -> (Ground, Life) {
+        static LIVED_IN: crate::tests::GrownOnce<(Ground, Life)> = crate::tests::GrownOnce::new();
+        LIVED_IN.world(seed, || grow(seed)).clone()
+    }
+
+    fn grow(seed: u64) -> (Ground, Life) {
         let mut r = law::Rates::default();
         let land = land::Land::born(seed);
         land.bend(&mut r);
-        let mut g = Ground::make(seed, &r, land, &history::Canvas::make(seed));
+        let mut g = crate::tests::plain_ground(seed).clone();
         let mut life = Life::seed(&g, seed, 24);
         for _ in 0..240 { life.step(&mut g, &r, seed); }
         (g, life)
@@ -851,7 +1189,7 @@ mod tests {
         let flock = Flock::settle(g, life, g.seed);
         let flight = flock.fly(g, &wind, g.seed, 3.0, false);
         let motion = if force == Some(0.0) { Motion::default() } else { Motion::of(g, life, &wind, 3.0) };
-        let w = World { g, life, flock: &flock, flight: &flight, wind: &wind, motion: &motion };
+        let w = World::of(g, life, &flock, &flight, &wind, &motion);
         let all = w.voices();
         let at = spot.unwrap_or_else(|| w.place(&all, Some(like)));
         let ear = Ear::new(g, at.0, at.1);
@@ -880,8 +1218,9 @@ mod tests {
         let mut sudden: Vec<[f32; 2]> = (0..8 * RATE).map(|i| [hum(i) * if i > 6 * RATE { 0.6 } else { 0.05 }; 2]).collect();
         let mut even: Vec<[f32; 2]> = (0..8 * RATE).map(|i| [hum(i) * 0.05; 2]).collect();
         let before = even.clone();
-        ease_sudden_swells(&mut sudden);
-        ease_sudden_swells(&mut even);
+        let ease = |x: &mut Vec<[f32; 2]>| { let eased = ease_of_sudden_swells(x); turn_down(x, &eased); };
+        ease(&mut sudden);
+        ease(&mut even);
         let jump = decibels_apart(mean_loudness(&sudden[7 * RATE..]), mean_loudness(&sudden[2 * RATE..4 * RATE]));
         assert!((3.0..11.0).contains(&jump), "{jump} dB");
         assert!(even == before);
@@ -894,7 +1233,7 @@ mod tests {
         let flock = Flock::settle(&g, &life, seed);
         let flight = flock.fly(&g, &wind, seed, secs, false);
         let motion = Motion::default();
-        let w = World { g: &g, life: &life, flock: &flock, flight: &flight, wind: &wind, motion: &motion };
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
         let v = w.voices().into_iter().filter(|v| v.stem == BREEZE).max_by(|a, b| a.loud.total_cmp(&b.loud)).expect("an open edge");
         let mut sound = vec![0.0f32; (secs * RATE as f32) as usize];
         w.play(&v, 7, secs, &mut sound);
@@ -960,49 +1299,165 @@ mod tests {
 
     fn smooth(v: &[f32], half: usize) -> Vec<f32> { (0..v.len()).map(|i| { let s = &v[i.saturating_sub(half)..(i + half + 1).min(v.len())]; s.iter().sum::<f32>() / s.len() as f32 }).collect() }
 
-    #[derive(Clone)]
-    struct Plant { cells_per_second: f32, swell: f32, likeness: f32 }
+    const CONTACTS_TO_JUDGE_A_PLANT_BY: f32 = 20.0;
+    const MOST_HEARINGS_OF_ONE_PLANT: f32 = 20.0;
 
-    fn each_plant_seen_and_heard(seed: u64) -> Vec<Plant> {
+    struct Plant { cells_per_second: f32, contacts_in_one_hearing: f32, seen: Vec<f32>, heard: Vec<f32>, heard_if_contacts_ignored_the_branch: Vec<f32> }
+
+    impl Plant {
+        fn is_sparse(&self) -> bool { self.contacts_in_one_hearing < CONTACTS_TO_JUDGE_A_PLANT_BY }
+
+        fn likeness_to(&self, heard: &[f32], heard_late_by_looks: usize) -> f32 {
+            const LOOKS_LEFT_OUT_AT_THE_START: usize = 10;
+            const LOOKS_LEFT_OUT_AT_THE_END: usize = 20;
+            let many = self.seen.len().min(heard.len()) - LOOKS_LEFT_OUT_AT_THE_END;
+            alike(&self.seen[LOOKS_LEFT_OUT_AT_THE_START..many - heard_late_by_looks], &heard[LOOKS_LEFT_OUT_AT_THE_START + heard_late_by_looks..many])
+        }
+    }
+
+    const MOST_UNLIKE_THEIR_SOUND: f32 = 0.05;
+
+    fn share_unlike(likenesses: impl Iterator<Item = f32>) -> f32 {
+        const LEAST_LIKENESS: f32 = 0.6;
+        let all: Vec<f32> = likenesses.collect();
+        all.iter().filter(|l| **l <= LEAST_LIKENESS).count() as f32 / all.len().max(1) as f32
+    }
+
+    fn loudness_at_each_look(w: &World, ear: &Ear, reverb: Option<&crate::tone::StereoReverb>, (v, h): &(Voice, Heard), luck: u64, secs: f32) -> Vec<f32> {
+        let n = (secs * RATE as f32) as usize;
+        let (mut mono, mut leaves) = (vec![0.0f32; n], Take { dry: vec![[0.0; 2]; n], wet: vec![0.0; n], shares: vec![] });
+        w.play(v, luck, secs, &mut mono);
+        ear.put(&mut mono, h, &mut leaves.dry, &mut leaves.wet);
+        let step = (RATE as f32 / crate::motion::LOOKS_PER_SECOND) as usize;
+        arrive_one(reverb, &leaves).chunks(step).map(|c| (c.iter().map(|v| v[0].sq() + v[1].sq()).sum::<f32>() / c.len() as f32).sqrt()).collect()
+    }
+
+    fn luck_of_each_hearing(first: u64, many: usize) -> impl Iterator<Item = u64> { std::iter::successors(Some(first), |s| Some(crate::rng::mix(*s))).take(many) }
+
+    struct PreparedWorld {
+        g: Ground,
+        life: Life,
+        wind: Wind,
+        flock: Flock,
+        flight: Flight,
+        motion: Motion,
+        ear: Ear,
+        reverb: Option<crate::tone::StereoReverb>,
+        plants: Vec<(Voice, Heard)>,
+    }
+
+    fn prepare_moving_world(seed: u64) -> PreparedWorld {
         const SECS: f32 = 16.0;
         let (g, life) = grown(seed);
         let wind = Wind::of(&g, SECS);
         let flock = Flock::settle(&g, &life, seed);
         let flight = flock.fly(&g, &wind, seed, SECS, true);
         let motion = Motion::of(&g, &life, &wind, SECS);
-        let w = World { g: &g, life: &life, flock: &flock, flight: &flight, wind: &wind, motion: &motion };
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
         let all = w.voices();
         let at = w.place(&all, Some(LEAVES));
         let ear = Ear::new(&g, at.0, at.1);
-        let near: Vec<_> = w.choose(&ear, &all).into_iter().filter(|p| p.0.stem == LEAVES).collect();
-        let m = metres_per_cell(&g);
-        let step = (RATE as f32 / crate::motion::LOOKS_PER_SECOND) as usize;
-        near.iter().filter_map(|p| {
-            let Kind::Leaf { speeds, .. } = &p.0.kind else { return None };
-            if speeds.is_empty() { return None; }
-            let seen = smooth(speeds, 4);
-            let alone = arrive(&ear, &w.takes(&ear, std::slice::from_ref(p), SECS), seed);
-            let heard = smooth(&alone[LEAVES].chunks(step).map(|c| (c.iter().map(|v| v[0].sq() + v[1].sq()).sum::<f32>() / c.len() as f32).sqrt()).collect::<Vec<_>>(), 4);
-            let many = seen.len().min(heard.len()) - 20;
-            let speed = seen.iter().sum::<f32>() / seen.len() as f32;
-            let swell = (seen.iter().map(|v| (v - speed).sq()).sum::<f32>() / seen.len() as f32).sqrt() / speed.max(1e-9);
-            Some(Plant { cells_per_second: speed / m, swell, likeness: alike(&seen[10..many], &heard[10..many]) })
-        }).collect()
+        let clap = ear.room.clap(w.g.seed);
+        let reverb = crate::tone::StereoReverb::new(&clap, (SECS * RATE as f32) as usize);
+        let plants = w.choose(&ear, &all).into_iter().filter(|p| p.0.stem == LEAVES).collect();
+        PreparedWorld { g, life, wind, flock, flight, motion, ear, reverb, plants }
+    }
+
+    fn evaluate_moving_plant(pw: &PreparedWorld, p: &(Voice, Heard)) -> Option<Plant> {
+        const PLAINLY_MOVING_CELLS_PER_SECOND: f32 = 0.3;
+        const LOOKS_SMOOTHED_OVER_EACH_SIDE: usize = 10;
+        const SECS: f32 = 16.0;
+        let w = World::of(&pw.g, &pw.life, &pw.flock, &pw.flight, &pw.wind, &pw.motion);
+        let m = metres_per_cell(&pw.g);
+        let Kind::Leaf { mass, long, dry, open, speeds } = p.0.kind.clone() else { return None };
+        if speeds.is_empty() { return None; }
+        let seen = smooth(&speeds, LOOKS_SMOOTHED_OVER_EACH_SIDE);
+        let cells_per_second = seen.iter().sum::<f32>() / seen.len() as f32 / m;
+        if cells_per_second <= PLAINLY_MOVING_CELLS_PER_SECOND { return None; }
+        let made = speeds.iter().map(|s| share_of_leaf_contacts_made(s / LEAF_SPEED_THAT_RUSTLES_LIKE_A_FRESH_BREEZE_METRES_PER_SECOND)).sum::<f32>() / speeds.len() as f32;
+        let contacts_in_one_hearing = made * most_leaf_contacts_a_second(mass, long, dry) * SECS;
+        let hearings = (CONTACTS_TO_JUDGE_A_PLANT_BY / contacts_in_one_hearing.max(1e-3)).ceil().clamp(1.0, MOST_HEARINGS_OF_ONE_PLANT) as usize;
+        let on_average = |p: &(Voice, Heard)| {
+            let mut sum = vec![0.0f32; (SECS * crate::motion::LOOKS_PER_SECOND) as usize];
+            for luck in luck_of_each_hearing(w.seed_of(&p.0), hearings) { for (s, l) in sum.iter_mut().zip(loudness_at_each_look(&w, &pw.ear, pw.reverb.as_ref(), p, luck, SECS)) { *s += l / hearings as f32; } }
+            smooth(&sum, LOOKS_SMOOTHED_OVER_EACH_SIDE)
+        };
+        let heard = on_average(p);
+        let speed_that_makes_as_many_contacts = LEAF_SPEED_THAT_RUSTLES_LIKE_A_FRESH_BREEZE_METRES_PER_SECOND * (2.2 * made).sqrt();
+        let mut heedless = p.clone();
+        heedless.0.kind = Kind::Leaf { mass, long, dry, open, speeds: vec![speed_that_makes_as_many_contacts; speeds.len()] };
+        let heard_if_contacts_ignored_the_branch = on_average(&heedless);
+        Some(Plant { cells_per_second, contacts_in_one_hearing, seen, heard, heard_if_contacts_ignored_the_branch })
     }
 
     #[test]
-    fn leaves_are_heard_when_the_branches_are_seen_to_move() {
-        const PLAINLY_MOVING_CELLS_PER_SECOND: f32 = 0.3;
+    fn leaf_contacts_follow_the_branch_on_average_over_many_hearings() {
         const FEWEST_MOVING_WORLDS: usize = 4;
-        let worlds: Vec<Vec<Plant>> = std::thread::scope(|t| [1u64, 2, 4, 6, 11, 14, 17, 20, 28, 405, 422, 473, 482, 521, 541, 562, 709, 811, 833, 837].map(|s| t.spawn(move || each_plant_seen_and_heard(s))).map(|h| h.join().expect("world")).to_vec());
-        let plain: Vec<Vec<&Plant>> = worlds.iter().map(|w| w.iter().filter(|p| p.cells_per_second > PLAINLY_MOVING_CELLS_PER_SECOND).collect()).collect();
-        let moving = plain.iter().filter(|w| !w.is_empty()).count();
-        let mut plants: Vec<&Plant> = plain.into_iter().flatten().collect();
-        plants.sort_by(|a, b| a.likeness.total_cmp(&b.likeness));
-        let said: Vec<_> = plants.iter().take(12).map(|p| format!("{:.2} cells/s, swells by {:.2}, likeness {:.2}", p.cells_per_second, p.swell, p.likeness)).collect();
-        let unlike = plants.iter().filter(|p| p.likeness <= 0.6).count();
-        println!("{} plants in {moving} worlds, {unlike} unlike their own sound, middle likeness {:.2}, middle swell {:.2}; worst: {said:?}", plants.len(), plants[plants.len() / 2].likeness, plants[plants.len() / 2].swell);
-        assert!(moving >= FEWEST_MOVING_WORLDS && unlike * 20 <= plants.len(), "{unlike} of {} plants do not match their own sound: {said:?}", plants.len());
+        const FEWEST_SPARSE_PLANTS: usize = 20;
+        const LOOKS_CLEARLY_LATE: usize = 25;
+        const WORKERS: usize = 12;
+        let seeds = [1u64, 2, 4, 6, 11, 14, 17, 20, 28, 405, 422, 473, 482, 521, 541, 562, 709, 811, 833, 837];
+        let next_seed = std::sync::atomic::AtomicUsize::new(0);
+        let mut prepared: Vec<(usize, PreparedWorld)> = std::thread::scope(|t| {
+            let (seeds, next_seed) = (&seeds, &next_seed);
+            (0..WORKERS).map(|_| t.spawn(move || {
+                let mut out = Vec::new();
+                loop {
+                    let idx = next_seed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= seeds.len() { break; }
+                    out.push((idx, prepare_moving_world(seeds[idx])));
+                }
+                out
+            })).collect::<Vec<_>>().into_iter().flat_map(|h| h.join().expect("world")).collect()
+        });
+        prepared.sort_by_key(|(idx, _)| *idx);
+        let prepared: Vec<PreparedWorld> = prepared.into_iter().map(|(_, w)| w).collect();
+        let tasks: Vec<(usize, usize)> = prepared.iter().enumerate().flat_map(|(wi, w)| (0..w.plants.len()).map(move |pi| (wi, pi))).collect();
+        let next_task = std::sync::atomic::AtomicUsize::new(0);
+        let mut done: Vec<(usize, usize, Option<Plant>)> = std::thread::scope(|t| {
+            let (prepared, tasks, next_task) = (&prepared, &tasks, &next_task);
+            (0..WORKERS.min(tasks.len().max(1))).map(|_| t.spawn(move || {
+                let mut out = Vec::new();
+                loop {
+                    let idx = next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= tasks.len() { break; }
+                    let (wi, pi) = tasks[idx];
+                    out.push((wi, pi, evaluate_moving_plant(&prepared[wi], &prepared[wi].plants[pi])));
+                }
+                out
+            })).collect::<Vec<_>>().into_iter().flat_map(|h| h.join().expect("plant")).collect()
+        });
+        done.sort_by_key(|(wi, pi, _)| (*wi, *pi));
+        let mut worlds: Vec<Vec<Plant>> = (0..prepared.len()).map(|_| Vec::new()).collect();
+        for (wi, _, plant) in done { if let Some(p) = plant { worlds[wi].push(p); } }
+        let moving = worlds.iter().filter(|w| !w.is_empty()).count();
+        let plants: Vec<&Plant> = worlds.iter().flatten().collect();
+        let sparse: Vec<&Plant> = plants.iter().copied().filter(|p| p.is_sparse()).collect();
+        let mut worst: Vec<(f32, f32, f32)> = plants.iter().map(|p| (p.likeness_to(&p.heard, 0), p.contacts_in_one_hearing, p.cells_per_second)).collect();
+        worst.sort_by(|a, b| a.0.total_cmp(&b.0));
+        println!("worst (likeness, contacts in one hearing, cells a second): {:.2?}", &worst[..worst.len().min(12)]);
+        let too_few = plants.iter().filter(|p| p.contacts_in_one_hearing * MOST_HEARINGS_OF_ONE_PLANT < CONTACTS_TO_JUDGE_A_PLANT_BY).count();
+        println!("each plant heard at most {MOST_HEARINGS_OF_ONE_PLANT} times; {too_few} of {} plants make fewer than {CONTACTS_TO_JUDGE_A_PLANT_BY} contacts even so", plants.len());
+        assert!(moving >= FEWEST_MOVING_WORLDS && sparse.len() >= FEWEST_SPARSE_PLANTS, "{moving} worlds move, {} sparse plants", sparse.len());
+        for (which, plants) in [("all", &plants), ("sparse", &sparse)] {
+            let own = share_unlike(plants.iter().map(|p| p.likeness_to(&p.heard, 0)));
+            let faults = [
+                ("late", share_unlike(plants.iter().map(|p| p.likeness_to(&p.heard, LOOKS_CLEARLY_LATE)))),
+                ("another plant's", share_unlike(plants.iter().enumerate().map(|(i, p)| p.likeness_to(&plants[(i + plants.len() / 2) % plants.len()].heard, 0)))),
+                ("heedless of the branch", share_unlike(plants.iter().map(|p| p.likeness_to(&p.heard_if_contacts_ignored_the_branch, 0)))),
+            ];
+            println!("{which}: {} plants, unlike their own sound {own:.3}, with a faulty sound {faults:.3?}", plants.len());
+            for (fault, unlike) in faults { assert!(unlike > MOST_UNLIKE_THEIR_SOUND, "{which} plants: a sound that is {fault} goes unnoticed: {unlike}"); }
+        }
+        let own = share_unlike(worst.iter().map(|w| w.0));
+        assert!(own <= MOST_UNLIKE_THEIR_SOUND, "{own} of {} plants do not match their own sound", plants.len());
+    }
+
+    #[test]
+    fn each_sort_keeps_its_own_name_and_limit() {
+        let named = [(BREEZE, "breeze"), (LEAVES, "leaves"), (STALKS, "stems"), (MOUTHS, "mouths"), (WAVES, "waves"), (FALLS, "falls"), (DRIPS, "drips"), (PUMPS, "pumps"), (LIMBS, "limbs"), (CREAKS, "creaks"), (WINGS, "wings"), (RAIN, "rain"), (BREAKS, "breaks")];
+        for (k, name) in named { assert_eq!(STEMS[k], name); }
+        assert_eq!([WINGS, RAIN, BREAKS].map(|k| SORTS[k].most_voices), [14, 16, 24]);
     }
 
     #[test]
@@ -1033,10 +1488,11 @@ mod tests {
         for seed in [521, 541] {
             let (g, life) = grown(seed);
             let wind = Wind::of(&g, 8.0);
-            let looks: Vec<Life> = (0..40).map(|k| life.blown(&g, &wind, k as f32 * 0.2)).collect();
+            let swings = life.swings(&g, &wind, 8.0);
+            let looks: Vec<Life> = (0..40).map(|k| swings.at(k as f32 * 0.2)).collect();
             let (flock, motion) = (Flock::settle(&g, &life, seed), Motion::default());
             let flight = flock.fly(&g, &wind, seed, 8.0, true);
-            let w = World { g: &g, life: &life, flock: &flock, flight: &flight, wind: &wind, motion: &motion };
+            let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
             for v in w.voices().iter().filter(|v| v.stem == PUMPS) {
                 let who = life.bodies.iter().position(|b| b.alive && b.throb(&wind).is_some_and(|t| (b.n[t.heart].x, b.n[t.heart].y) == (v.x, v.y))).expect("a body for each heart");
                 let swings = (0..life.bodies[who].n.len()).filter(|n| life.bodies[who].n[*n].alive).map(|n| {
@@ -1049,15 +1505,307 @@ mod tests {
     }
 
     #[test]
+    fn a_heart_far_from_the_camera_does_not_gurgle_like_a_stream() {
+        const SECS: f32 = 6.0;
+        let (g, life) = grown(502);
+        let wind = Wind::of(&g, SECS);
+        let (flock, motion) = (Flock::settle(&g, &life, 502), Motion::default());
+        let flight = flock.fly(&g, &wind, 502, SECS, true);
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
+        let above_the_thump = |close: f32| {
+            let mut o = vec![0.0f32; (SECS * RATE as f32) as usize];
+            w.play(&Voice { stem: PUMPS, x: 0.0, y: 0.0, loud: 0.3, kind: Kind::Pump { hz: 1.0, wide: 0.08, phase: 2.4, close } }, 7, SECS, &mut o);
+            for _ in 0..3 { thin(&mut o, 500.0); }
+            root_mean_square(&o)
+        };
+        let (close, far) = (above_the_thump(1.0), above_the_thump(0.0));
+        assert!(close > 2.0 * far, "close {close} far {far}");
+    }
+
+    #[test]
+    fn a_thing_leaving_the_picture_fades_and_never_cuts_off() {
+        const PLACES: usize = 200;
+        let shown = Shown { left: 100.0, top: 0.0, wide: 400.0, high: 300.0 };
+        let shares: Vec<f32> = (0..PLACES).map(|k| shown.share_in_view(450.0 + k as f32, 100.0)).collect();
+        assert!(shares[0] == 1.0 && shares[PLACES - 1] == 0.0);
+        assert!(shares.windows(2).all(|p| p[0] >= p[1] && p[0] - p[1] < 0.05));
+    }
+
+    #[test]
+    fn leaf_contacts_keep_no_even_beat() {
+        const SECS: f32 = 12.0;
+        let (g, life) = grown(502);
+        let wind = Wind::of(&g, SECS);
+        let (flock, motion) = (Flock::settle(&g, &life, 502), Motion::default());
+        let flight = flock.fly(&g, &wind, 502, SECS, true);
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
+        let mut o = vec![0.0f32; (SECS * RATE as f32) as usize];
+        w.play(&Voice { stem: LEAVES, x: 200.0, y: 100.0, loud: 0.3, kind: Kind::Leaf { mass: 9.0, long: 0.05, dry: 0.5, open: 1.0, speeds: vec![0.35; 300] } }, 7, SECS, &mut o);
+        let most = strongest_even_beat(&o);
+        assert!(most < MOST_REPEAT_WITHOUT_AN_EVEN_BEAT, "the contacts repeat: {most}");
+    }
+
+    #[test]
+    fn an_even_beat_is_noticed() {
+        const BEATS_A_SECOND: usize = 8;
+        const CLICK_SAMPLES: usize = RATE as usize / 50;
+        let every = RATE as usize / BEATS_A_SECOND;
+        let beat: Vec<f32> = (0..12 * RATE as usize).map(|i| if i % every < CLICK_SAMPLES { if i % 2 == 0 { 0.3 } else { -0.3 } } else { 0.0 }).collect();
+        let most = strongest_even_beat(&beat);
+        assert!(most >= MOST_REPEAT_WITHOUT_AN_EVEN_BEAT, "an even beat goes unnoticed: {most}");
+    }
+
+    const MOST_REPEAT_WITHOUT_AN_EVEN_BEAT: f32 = 0.35;
+
+    fn strongest_even_beat(o: &[f32]) -> f32 {
+        const LOOKS_A_SECOND: usize = 100;
+        let level: Vec<f32> = o.chunks(RATE as usize / LOOKS_A_SECOND).map(root_mean_square).collect();
+        (4..LOOKS_A_SECOND).map(|late| alike(&level[..level.len() - late], &level[late..])).fold(0.0, f32::max)
+    }
+
+    fn short_clear_tones_share(o: &[f32]) -> f32 {
+        let mut above = o.to_vec();
+        for _ in 0..3 { thin(&mut above, 400.0); }
+        root_mean_square(&above) / root_mean_square(o).max(1e-9)
+    }
+
+    #[test]
+    fn small_bodies_seen_from_afar_beat_without_bubbling() {
+        const SECS: f32 = 6.0;
+        const SMALL_BESIDE_THE_WIDTH_SHOWN: f32 = 0.01;
+        let mut heard = 0;
+        for seed in [502, 521, 541, 833] {
+            let (g, life) = grown(seed);
+            let m = metres_per_cell(&g);
+            let wind = Wind::of(&g, SECS);
+            let (flock, motion) = (Flock::settle(&g, &life, seed), Motion::default());
+            let flight = flock.fly(&g, &wind, seed, SECS, true);
+            let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
+            for v in w.voices().iter().filter(|v| matches!(v.kind, Kind::Pump { wide, .. } if wide < SMALL_BESIDE_THE_WIDTH_SHOWN * W as f32 * m)).take(3) {
+                let mut o = vec![0.0f32; (SECS * RATE as f32) as usize];
+                w.play(v, 7, SECS, &mut o);
+                let mut with_bubbles = vec![0.0f32; o.len()];
+                let Kind::Pump { hz, wide, phase, .. } = v.kind else { continue };
+                w.play(&Voice { kind: Kind::Pump { hz, wide, phase, close: 1.0 }, ..v.clone() }, 7, SECS, &mut with_bubbles);
+                heard += 1;
+                assert!(short_clear_tones_share(&o) < 0.9 * short_clear_tones_share(&with_bubbles), "seed {seed}: a small far body bubbles");
+            }
+        }
+        assert!(heard > 0, "no small body beats in any of the worlds");
+    }
+
+    #[test]
+    fn leaves_are_separate_contacts_and_no_steady_hiss() {
+        const SECS: f32 = 12.0;
+        let (g, life) = grown(502);
+        let wind = Wind::of(&g, SECS);
+        let (flock, motion) = (Flock::settle(&g, &life, 502), Motion::default());
+        let flight = flock.fly(&g, &wind, 502, SECS, true);
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
+        let mut o = vec![0.0f32; (SECS * RATE as f32) as usize];
+        w.play(&Voice { stem: LEAVES, x: 200.0, y: 100.0, loud: 0.3, kind: Kind::Leaf { mass: 9.0, long: 0.05, dry: 0.5, open: 1.0, speeds: vec![0.35; 300] } }, 7, SECS, &mut o);
+        let mut level: Vec<f32> = o.chunks(RATE as usize / 200).map(root_mean_square).collect();
+        let whole = root_mean_square(&level);
+        level.sort_by(f32::total_cmp);
+        let steady = level[level.len() / 2] / whole;
+        assert!(steady < 0.5, "the leaves hiss without a break: {steady}");
+    }
+
+    #[test]
+    fn a_tiny_thing_beside_the_listener_is_heard_from_where_the_camera_stands() {
+        let (g, life) = grown(833);
+        let wind = Wind::of(&g, 3.0);
+        let (flock, motion) = (Flock::settle(&g, &life, 833), Motion::default());
+        let flight = flock.fly(&g, &wind, 833, 3.0, true);
+        let ear = Ear::new(&g, 466.0, 392.0);
+        let beside = Voice { stem: STALKS, x: 468.0, y: 392.0, loud: 0.1, kind: Kind::Stalk { thick: 0.1, run: 4.0, open: 1.0, seen: 1.0 } };
+        let gain = |shown: Shown| World { shown, ..World::of(&g, &life, &flock, &flight, &wind, &motion) }.reaches(&ear, &beside).gain;
+        let (whole, close) = (gain(Shown::whole()), gain(Shown { left: 440.0, top: 370.0, wide: 80.0, high: 50.0 }));
+        assert!(close > 2.5 * whole, "whole world shown {whole}, shown close {close}");
+    }
+
+    #[test]
+    fn what_passes_the_listener_swells_smoothly_and_stays_louder_near_than_far_without_covering_the_rest() {
+        let (g, life) = grown(833);
+        let wind = Wind::of(&g, 3.0);
+        let (flock, motion) = (Flock::settle(&g, &life, 833), Motion::default());
+        let flight = flock.fly(&g, &wind, 833, 3.0, true);
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
+        let ear = Ear::new(&g, 466.0, 392.0);
+        let at_distance = |metres: f32| w.from_where_the_camera_stands(&ear, Heard { far: metres, gain: 1.0 / (1.0 + metres), cut: 20_000.0, side: 0.0, room: 0.1 }).gain;
+        let passing: Vec<f32> = (-300..=300).map(|k| at_distance((k as f32 * 0.1).abs())).collect();
+        assert!(passing[..=300].windows(2).all(|p| p[1] >= p[0]) && passing[300..].windows(2).all(|p| p[1] <= p[0]), "not nearest at its loudest");
+        assert!(passing.windows(2).all(|p| decibels_apart(p[0].max(p[1]), p[0].min(p[1])) < 0.5), "the passing thing jumps");
+        assert!(decibels_apart(at_distance(0.0), at_distance(30.0)) > 6.0, "near and far sound alike");
+        let several_beside = 5.0f32.sqrt() * at_distance(0.3);
+        assert!(decibels_apart(several_beside, at_distance(10.0)) < 12.0, "five things beside the listener cover one ten metres off");
+    }
+
+    #[test]
+    fn a_pour_is_heard_by_how_much_runs_and_stops_when_it_stops() {
+        const SECS: f32 = 4.0;
+        let (g, life) = grown(502);
+        let wind = Wind::of(&g, SECS);
+        let (flock, motion) = (Flock::settle(&g, &life, 502), Motion::default());
+        let flight = flock.fly(&g, &wind, 502, SECS, true);
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
+        let poured = |cells: f32| {
+            let given: Vec<Given> = (0..30).map(|k| Given { sec: 1.0 + k as f32 / 30.0, x: 300.0, y: 200.0, what: Gives::Fluid, cells, cells_per_second: 25.0 }).collect();
+            let mut o = vec![0.0f32; (SECS * RATE as f32) as usize];
+            w.play(&Voice { stem: BREAKS, x: 300.0, y: 200.0, loud: 0.3, kind: Kind::Breaks { given } }, 7, SECS, &mut o);
+            o
+        };
+        let (rush, trickle) = (poured(25.0), poured(1.0));
+        let during = |o: &[f32]| root_mean_square(&o[RATE..2 * RATE]);
+        assert!(decibels_apart(during(&rush), during(&trickle)) > 8.0, "a rush sounds no louder than a trickle");
+        assert!(during(&rush) > 20.0 * root_mean_square(&rush[(2.6 * RATE as f32) as usize..]), "it runs on after the water has stopped");
+        assert!(root_mean_square(&rush[..(0.99 * RATE as f32) as usize]) < 1e-6, "it is heard before it runs");
+    }
+
+    fn heard_in_a_sea(sounds: &[(usize, Sight, &dyn Fn(f32) -> f32)]) -> Vec<[f32; 2]> {
+        const SECS: usize = 12;
+        let mut parts = vec![vec![[0.0f32; 2]; SECS * RATE]; STEMS.len()];
+        let mut takes: Vec<Take> = STEMS.iter().map(|_| Take { dry: vec![], wet: vec![], shares: vec![] }).collect();
+        for (stem, sight, loud) in sounds {
+            for (i, v) in parts[*stem].iter_mut().enumerate() { *v = [loud(i as f32 / RATE as f32) * if i % 2 == 0 { 1.0 } else { -1.0 }; 2]; }
+            takes[*stem].shares.push(Share { stem: *stem, x: 0.0, y: 0.0, metres: 1.0, power: 1.0, sight: *sight });
+        }
+        hold_swimmers_under_the_water(&mut parts, &takes);
+        parts.swap_remove(SWIMS)
+    }
+
+    fn one_side(x: &[[f32; 2]]) -> Vec<f32> { x.iter().map(|v| v[0]).collect() }
+
+    fn quarter_seconds(x: &[[f32; 2]]) -> Vec<f32> { one_side(x).chunks(RATE / 4).map(root_mean_square).collect() }
+
+    #[test]
+    fn swimmers_stay_under_the_water_that_is_seen() {
+        const DROP_LOUD: f32 = 0.2;
+        const DROP_SECONDS: f32 = 0.05;
+        let steady = |_: f32| 0.02;
+        let dripping = |sec: f32| if sec.fract() < DROP_SECONDS { DROP_LOUD } else { 0.0 };
+        let water: [(usize, &dyn Fn(f32) -> f32, f32); 2] = [(WAVES, &steady, 0.02), (DRIPS, &dripping, DROP_LOUD * DROP_SECONDS.sqrt())];
+        for (stem, loud, level) in water {
+            let held = root_mean_square(&one_side(&heard_in_a_sea(&[(stem, Sight::Drawn, loud), (SWIMS, Sight::Drawn, &|_| 0.1)])));
+            assert!((decibels_apart(level, held) - 3.0).abs() < 0.5, "{} at {level}, swimmers at {held}", STEMS[stem]);
+        }
+    }
+
+    #[test]
+    fn a_lone_loud_drop_does_not_make_the_swimmers_jump() {
+        let drop = |sec: f32| if (6.0..6.05).contains(&sec) { 0.5 } else { 0.0 };
+        let without = quarter_seconds(&heard_in_a_sea(&[(WAVES, Sight::Drawn, &|_| 0.02), (SWIMS, Sight::Drawn, &|_| 0.1)]));
+        let with = quarter_seconds(&heard_in_a_sea(&[(WAVES, Sight::Drawn, &|_| 0.02), (DRIPS, Sight::Drawn, &drop), (SWIMS, Sight::Drawn, &|_| 0.1)]));
+        assert!(without.iter().zip(&with).all(|(a, b)| decibels_apart(a.max(*b), a.min(*b)) < 0.5), "{without:?} {with:?}");
+    }
+
+    #[test]
+    fn the_swimmers_follow_the_water_slowly() {
+        let rising = |sec: f32| if sec < 6.0 { 0.01 } else { 0.05 };
+        let held = quarter_seconds(&heard_in_a_sea(&[(WAVES, Sight::Drawn, &rising), (SWIMS, Sight::Drawn, &|_| 0.1)]));
+        assert!(held.windows(2).all(|p| decibels_apart(p[0].max(p[1]), p[0].min(p[1])) < 3.5), "{held:?}");
+        assert!(decibels_apart(held[held.len() - 1], held[0]) > 10.0, "they never follow it: {held:?}");
+    }
+
+    #[test]
+    fn swimmers_are_only_ever_turned_down() {
+        let quiet = heard_in_a_sea(&[(WAVES, Sight::Drawn, &|_| 0.05), (SWIMS, Sight::Drawn, &|_| 0.01)]);
+        assert!(quiet.iter().all(|v| (v[0].abs() - 0.01).abs() < 1e-6));
+    }
+
+    #[test]
+    fn swimmers_keep_a_low_level_where_no_water_is_heard() {
+        let faint = |_: f32| 1e-4;
+        let off_the_screen = |_: f32| 0.05;
+        let swimming = |_: f32| 0.1;
+        let views: [&[(usize, Sight, &dyn Fn(f32) -> f32)]; 3] = [
+            &[(SWIMS, Sight::Drawn, &swimming)],
+            &[(WAVES, Sight::Drawn, &faint), (SWIMS, Sight::Drawn, &swimming)],
+            &[(WAVES, Sight::Unseen, &off_the_screen), (SWIMS, Sight::Drawn, &swimming)],
+        ];
+        for view in views {
+            let held = root_mean_square(&one_side(&heard_in_a_sea(view)));
+            assert!((held / LOUDEST_SWIMMERS_WITH_NO_WATER_HEARD - 1.0).abs() < 0.02, "{held}");
+        }
+    }
+
+    #[test]
+    fn the_parts_of_a_sound_are_eased_as_the_whole_is() {
+        let hum = |i: usize, step: f32| (i as f32 * step).sin();
+        let calm: Vec<[f32; 2]> = (0..8 * RATE).map(|i| [0.02 * hum(i, 0.05); 2]).collect();
+        let burst: Vec<[f32; 2]> = (0..8 * RATE).map(|i| [if (4 * RATE..5 * RATE).contains(&i) { 0.3 * hum(i, 0.11) } else { 0.0 }; 2]).collect();
+        let whole: Vec<[f32; 2]> = calm.iter().zip(&burst).map(|(a, b)| [a[0] + b[0], a[1] + b[1]]).collect();
+        let (all, one, two) = (finish(&whole, 1.0), finish_as_part_of(&whole, &calm, 1.0), finish_as_part_of(&whole, &burst, 1.0));
+        assert!(all.iter().zip(one.iter().zip(&two)).all(|(w, (a, b))| (w[0] - a[0] - b[0]).abs() < 1e-3));
+    }
+
+    fn a_sea_and_its_swimmers(seed: u64, secs: f32) -> (Ground, Life, Sea, Shoals) {
+        let (g, life) = grown(seed);
+        let sea = Sea::settle(&g);
+        let shoals = Shoals::settle(&g, &sea, &life, secs, true, |_| vec![]);
+        (g, life, sea, shoals)
+    }
+
+    #[test]
+    fn a_swimmer_is_heard_at_each_stroke_of_its_tail_and_a_large_one_lower_and_louder() {
+        const SECS: f32 = 8.0;
+        let (g, life, sea, shoals) = [215, 182, 198, 197, 195].into_iter().map(|seed| a_sea_and_its_swimmers(seed, SECS)).find(|w| w.3.each.len() > 40).expect("a sea with swimmers");
+        let wind = Wind::of(&g, SECS);
+        let (flock, motion) = (Flock::settle(&g, &life, g.seed), Motion::default());
+        let flight = flock.fly(&g, &wind, g.seed, SECS, true);
+        let w = World { sea: Some(&sea), shoals: Some(&shoals), ..World::of(&g, &life, &flock, &flight, &wind, &motion) };
+        let voices: Vec<Voice> = w.voices().into_iter().filter(|v| v.stem == SWIMS).collect();
+        let long = |v: &Voice| if let Kind::Swim { who } = v.kind { shoals.each[who].long } else { 0.0 };
+        let largest = voices.iter().max_by(|a, b| long(a).total_cmp(&long(b))).expect("a large swimmer");
+        let smallest = voices.iter().min_by(|a, b| long(a).total_cmp(&long(b))).expect("a small swimmer");
+        assert!(largest.loud > 1.5 * smallest.loud, "large {} small {}", largest.loud, smallest.loud);
+        let Kind::Swim { who } = largest.kind else { unreachable!() };
+        let ear = Ear::new(&g, largest.x, largest.y);
+        let (mut dry, mut wet) = (vec![[0.0f32; 2]; SECS as usize * RATE], vec![0.0f32; SECS as usize * RATE]);
+        w.swim(&ear, largest, who, 7, SECS, &mut dry, &mut wet);
+        let (one, line) = (shoals.each[who], &shoals.lines[shoals.each[who].line]);
+        let sweeps = |sec: f32| (TAU * (shoals.at(sec)[who].strokes + one.luck) - TAU / line.wave_over_long()).cos().sq();
+        let (mut on, mut off) = (0.0f32, 0.0f32);
+        let sweeping: Vec<bool> = (0..=dry.len() / 200).map(|k| sweeps(k as f32 * 200.0 / RATE as f32) > 0.5).collect();
+        for (i, x) in dry.iter().enumerate() { if sweeping[i / 200] { on += x[0].sq() + x[1].sq(); } else { off += x[0].sq() + x[1].sq(); } }
+        assert!(on > 2.0 * off && on > 0.0, "{on} while the tail sweeps, {off} while it turns");
+    }
+
+    #[test]
+    fn a_drop_out_of_the_picture_is_far_quieter_than_one_in_it() {
+        let (g, life) = grown(833);
+        let wind = Wind::of(&g, 3.0);
+        let (flock, motion) = (Flock::settle(&g, &life, 833), Motion::default());
+        let flight = flock.fly(&g, &wind, 833, 3.0, true);
+        let w = World { shown: Shown { left: 300.0, top: 200.0, wide: 300.0, high: 200.0 }, ..World::of(&g, &life, &flock, &flight, &wind, &motion) };
+        let ear = Ear::new(&g, 450.0, 300.0);
+        let drop = |x: f32| Voice { stem: DRIPS, x, y: 300.0, loud: 0.2, kind: Kind::Drip { every: 1.0, seen_landing_first: 0.5, drop: 1.0, pool: true, hard: 0.5, bead: 0.002 } };
+        let (seen, unseen) = (w.reaches(&ear, &drop(590.0)).gain, w.reaches(&ear, &drop(660.0)).gain);
+        assert!(unseen < 0.35 * seen, "in the picture {seen}, out of it {unseen}");
+    }
+
+    #[test]
+    fn leaves_that_no_branch_moves_make_no_sound() {
+        let (g, life) = grown(502);
+        let wind = Wind::of(&g, 3.0);
+        let (flock, motion) = (Flock::settle(&g, &life, 502), Motion::default());
+        let flight = flock.fly(&g, &wind, 502, 3.0, true);
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
+        let mut o = vec![0.0f32; 3 * RATE as usize];
+        w.play(&Voice { stem: LEAVES, x: 200.0, y: 100.0, loud: 0.3, kind: Kind::Leaf { mass: 9.0, long: 0.05, dry: 0.5, open: 1.0, speeds: vec![] } }, 7, 3.0, &mut o);
+        assert!(root_mean_square(&o) < 1e-6);
+    }
+
+    #[test]
     fn a_beat_is_heard_each_time_the_pulse_is_drawn_and_on_small_speakers() {
         const SECS: f32 = 12.0;
         let (g, life) = grown(502);
         let wind = Wind::of(&g, SECS);
         let (flock, motion) = (Flock::settle(&g, &life, 502), Motion::default());
         let flight = flock.fly(&g, &wind, 502, SECS, true);
-        let w = World { g: &g, life: &life, flock: &flock, flight: &flight, wind: &wind, motion: &motion };
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
         let (hz, phase) = (1.0, 2.4);
-        let v = Voice { stem: PUMPS, x: 0.0, y: 0.0, loud: 0.3, kind: Kind::Pump { hz, wide: 0.08, phase } };
+        let v = Voice { stem: PUMPS, x: 0.0, y: 0.0, loud: 0.3, kind: Kind::Pump { hz, wide: 0.08, phase, close: 1.0 } };
         let mut o = vec![0.0f32; (SECS * RATE as f32) as usize];
         w.play(&v, 7, SECS, &mut o);
         let mut high = o.iter().map(|x| [*x; 2]).collect::<Vec<_>>();
@@ -1077,6 +1825,87 @@ mod tests {
             println!("sharpest jump, seed {seed}: {jump:.2} m/s");
             assert!(jump < 0.6, "seed {seed}: a branch jumps at {jump} m/s for one look");
         }
+    }
+
+    fn one_break(what: Gives) -> Vec<f32> {
+        let (g, life) = grown(3);
+        let (wind, motion) = (Wind::of(&g, 0.0), Motion::of(&g, &life, &Wind::of(&g, 0.0), 1.0));
+        let flock = Flock::settle(&g, &life, g.seed);
+        let flight = flock.fly(&g, &wind, g.seed, 1.0, false);
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
+        let mut o = vec![0.0; 2 * RATE];
+        w.breaking(&Given { sec: 0.5, x: 200.0, y: 200.0, what, cells: 120.0, cells_per_second: 90.0 }, &mut o, &mut Rng::new(5));
+        o
+    }
+
+    #[test]
+    fn a_break_is_heard_from_its_own_second_and_never_rings_high() {
+        for what in [Gives::Rock { hard: 1.0 }, Gives::Rock { hard: 0.1 }, Gives::Fluid] {
+            let o = one_break(what);
+            assert!(o[..RATE / 2].iter().all(|v| *v == 0.0), "{what:?} before it breaks");
+            let all = root_mean_square(&o[RATE / 2..]);
+            let steps: Vec<f32> = o.windows(2).map(|w| w[1] - w[0]).collect();
+            let hz = root_mean_square(&steps[RATE / 2..]) / all * RATE as f32 / TAU;
+            assert!(all > 1e-3 && hz < 1500.0, "{what:?} loudness {all}, middle pitch {hz}");
+        }
+    }
+
+    #[test]
+    fn a_front_swells_low_and_fades_as_the_threads_empty() {
+        let (g, life) = grown(3);
+        let wind = Wind::of(&g, 0.0);
+        let (flock, motion) = (Flock::settle(&g, &life, g.seed), Motion::of(&g, &life, &wind, 1.0));
+        let flight = flock.fly(&g, &wind, g.seed, 1.0, false);
+        let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
+        let steps: Vec<Given> = (0..90).map(|k| Given { sec: 1.0 + k as f32 / 30.0, x: 200.0, y: 200.0, what: Gives::Front { full: 1.0 - k as f32 / 90.0 }, cells: 8.0, cells_per_second: 240.0 }).collect();
+        let mut o = vec![0.0; 5 * RATE];
+        w.front(&steps, 7, &mut o);
+        let loud = |a: f32, b: f32| root_mean_square(&o[(a * RATE as f32) as usize..(b * RATE as f32) as usize]);
+        assert!(loud(0.0, 0.7) < 0.02 * loud(1.2, 2.0), "before {} during {}", loud(0.0, 0.7), loud(1.2, 2.0));
+        assert!(loud(3.2, 3.9) < 0.5 * loud(1.2, 2.0), "late {} early {}", loud(3.2, 3.9), loud(1.2, 2.0));
+        let steps: Vec<f32> = o.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(root_mean_square(&steps) / root_mean_square(&o) * (RATE as f32) / TAU < 900.0);
+        assert!(o[..RATE].iter().all(|v| v.abs() < 1e-4), "heard before it starts");
+    }
+
+    #[test]
+    fn with_the_whole_world_shown_nothing_unseen_is_heard() {
+        for seed in [833, 3] {
+            let (g, life) = grown(seed);
+            let wind = Wind::of(&g, 0.0);
+            let (flock, motion) = (Flock::settle(&g, &life, g.seed), Motion::of(&g, &life, &wind, 1.0));
+            let flight = flock.fly(&g, &wind, g.seed, 1.0, false);
+            let w = World::of(&g, &life, &flock, &flight, &wind, &motion);
+            assert!(w.voices().iter().all(|v| w.sight(v) != Sight::Unseen), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn far_water_off_the_screen_stays_faint_however_much_there_is() {
+        let (g, life) = grown(833);
+        let wind = Wind::of(&g, 0.0);
+        let (flock, motion) = (Flock::settle(&g, &life, g.seed), Motion::of(&g, &life, &wind, 1.0));
+        let flight = flock.fly(&g, &wind, g.seed, 1.0, false);
+        let w = World { shown: Shown { left: 0.0, top: 0.0, wide: 240.0, high: 140.0 }, ..World::of(&g, &life, &flock, &flight, &wind, &motion) };
+        let ear = Ear::new(&g, 120.0, 70.0);
+        let far = |many: usize| w.choose(&ear, &(0..many).map(|k| Voice { stem: FALLS, x: 900.0 + k as f32, y: 80.0, loud: 0.5, kind: Kind::Fall { drop: 3.0, flow: 1.0, pool: true } }).collect::<Vec<_>>()).len();
+        assert_eq!(far(200), far(2));
+    }
+
+    #[test]
+    fn no_sort_covers_the_rest_and_what_is_off_the_screen_is_not_lifted() {
+        let share = |stem: usize, sight: Sight| Share { stem, x: 0.0, y: 0.0, metres: 1.0, power: 1.0, sight };
+        let steady = |level: f32| (0..RATE).map(|i| { let v = level * (i as f32 * 0.05).sin(); [v, v] }).collect::<Vec<_>>();
+        let (loud, middling, faint, unseen) = (1.0, 0.1, 0.01, 0.01);
+        let sorts = [(BREEZE, loud, Sight::Drawn), (LEAVES, middling, Sight::Drawn), (WAVES, faint, Sight::Drawn), (FALLS, unseen, Sight::Unseen)];
+        let mut parts: Vec<_> = STEMS.iter().map(|_| steady(0.0)).collect();
+        let mut takes: Vec<Take> = STEMS.iter().map(|_| Take { dry: vec![], wet: vec![], shares: vec![] }).collect();
+        for (k, level, sight) in sorts { parts[k] = steady(level); takes[k].shares.push(share(k, sight)); }
+        balance(&mut parts, &takes);
+        let now: Vec<f32> = sorts.iter().map(|(k, _, _)| mean_loudness(&parts[*k])).collect();
+        assert!(now[0] > now[1] && now[1] > now[2], "the order changed: {now:?}");
+        assert!(now[0] < 15.0 * now[2], "one sort still covers another: {now:?}");
+        assert!(now[3] < 0.7 * now[2], "what is not seen was lifted: {now:?}");
     }
 
     #[test]
@@ -1158,6 +1987,23 @@ mod tests {
         assert!(far < 1.0, "a flyer jumps {far} cells where the loop starts again");
     }
 
+    #[test]
+    fn flyers_fly_home_and_are_never_dragged_there() {
+        const LOOKS_A_SECOND: usize = 30;
+        let (g, life) = grown(502);
+        let flock = Flock::settle(&g, &life, 502);
+        let flight = flock.fly(&g, &Wind::of(&g, 8.0), 502, 8.0, true);
+        let looks: Vec<Vec<crate::fly::Seen>> = (0..=8 * LOOKS_A_SECOND).map(|k| flight.at(k as f32 / LOOKS_A_SECOND as f32)).collect();
+        let step = |k: usize, n: usize| (looks[k + 1][n].x - looks[k][n].x, looks[k + 1][n].y - looks[k][n].y);
+        let along = |k: usize, n: usize| { let (d, a, b) = (step(k, n), &looks[k][n], &looks[k + 1][n]); d.0 * (a.vx + b.vx) + d.1 * (a.vy + b.vy) };
+        let (steps, flyers) = (looks.len() - 1, flock.flyers.len());
+        let backwards = (0..steps).map(|k| (0..flyers).filter(|n| along(k, *n) < -0.01).count()).sum::<usize>();
+        assert!(backwards * 100 < steps * flyers, "{backwards} of {} steps go backwards", steps * flyers);
+        let speed = |from: usize, to: usize| (from * LOOKS_A_SECOND..to * LOOKS_A_SECOND).map(|k| (0..flyers).map(|n| step(k, n).0.hypot(step(k, n).1)).sum::<f32>()).sum::<f32>() / (to - from) as f32;
+        assert!(speed(6, 8) < 1.5 * speed(0, 6), "flyers go home {} times as fast as they went out", speed(6, 8) / speed(0, 6));
+    }
+
+    #[cfg(feature = "default_look")]
     #[test]
     fn drawn_flyers_mark_the_picture_only_near_where_they_are_heard() {
         let (g, life) = grown(502);

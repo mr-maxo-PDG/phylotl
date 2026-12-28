@@ -5,6 +5,7 @@ use crate::rng::Rng;
 
 const GENERATIONS: usize = 3;
 const MOST_TASTE_FOR_THE_DEAD_IN_A_LIGHT_LIVER: f32 = 0.5;
+const MOST_TASTE_FOR_THE_DEAD_WITH_BLADES: f32 = 0.62;
 const CROWN_CELLS_FOR_ITS_SIZE: f32 = 10.0;
 const LOWEST_CROWN_CELLS: f32 = 12.0;
 const SIDEWAYS_FOR_EACH_CELL_FALLEN: f32 = 1.5;
@@ -17,6 +18,10 @@ const MOST_YOUNG_OF_ONE_PARENT: usize = 5;
 
 #[derive(Clone, Copy)]
 pub struct Standing { pub x: f32, pub y: f32, pub size: f32, pub age: f32, pub traits: Traits }
+
+pub fn bears_blades(b: &crate::body::Body, n: &crate::body::Node) -> bool {
+    n.air && b.t.taste < MOST_TASTE_FOR_THE_DEAD_WITH_BLADES && n.fringe > 0.06 && n.light > n.dead && n.light > 0.004 && n.rest().r / n.s <= 1.5 && (b.t.form.tuft <= 0.6 || n.link.len() < 2)
+}
 
 pub fn lives_on_light(t: &Traits) -> bool { t.taste < MOST_TASTE_FOR_THE_DEAD_IN_A_LIGHT_LIVER }
 
@@ -79,11 +84,9 @@ pub fn young_round(g: &Ground, wind: f32, grown: &[Standing], most: usize, size_
 mod tests {
     use super::*;
     use crate::body::Life;
-    use crate::history::Canvas;
-    use crate::land::Land;
 
     fn world(seed: u64) -> (Ground, Life) {
-        let g = Ground::make(seed, &Rates::default(), Land::born(seed), &Canvas::make(seed));
+        let g = crate::tests::plain_ground(seed).clone();
         let life = Life::seed(&g, seed, 160);
         (g, life)
     }

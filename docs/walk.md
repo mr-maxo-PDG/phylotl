@@ -9,7 +9,16 @@ Every body starts as a growth. No code says animal: some free themselves, and wh
 - **Leg length:** walking lengthens a leg through `adapt`. Longer legs raise the body, and the neck in front of the first pair grows with that height, since the mouth must reach the ground.
 - **Eating:** the mouth takes food from the ground it passes over (`bite`) until it holds `fill` times what the body needs, then the body stops. It walks on if others stand there.
 - **Growing:** fed past its needs, a body is built larger throughout (`swells`), so young are small and old are large. What starves leaves its matter on the ground where it fell.
-- **Steps:** a foot stays where it is put for 0.62 of each step, and the two of a pair take turns. The far one is drawn darker. A turn is a quick flip of 0.2 s through the narrow view of a body seen end on. Its back stays up all the way round.
+- **Steps:** a foot stays where it is put for 0.62 of each step, and the two of a pair take turns. The far one is drawn darker. A body with legs or arms turns round along its own way: the head doubles back and the rest follows through the same bend. Crawlers and rings back up instead. A crawler with no room either way draws itself in by 0.15 of its length and stretches out again, once in four seconds. Both numbers and the habit are made up, after the stride of an earthworm.
+
+## Each walker's own round
+
+- **Rule:** a clip repeats, so a walker must turn round twice and be back where it began. A turn costs about one body length of walking. A body with limbs that is awake and does not swim gets 8 seconds; if its walk does not fit, it is planned again with 16, and keeps those if it fits then (`Life::set_out_each_in_its_own_round`).
+- **Rest:** a walk leaves time for at least one of the body's own steps at rest (`rest_that_leaves_time_to_turn`). That length is a choice, not taken from a source.
+- **World:** its round is as long as its longest walker's (`Scene::seconds`). Wind, fish, flyers and drops take that round; a walker on 8 seconds goes twice.
+- **Program:** in a world of 16 seconds, `--frames` and `--sound` give twice the pictures and seconds asked for. `--break` keeps 8 seconds. Code that calls `World::grow(..).scene(..)` asks for it with `Moment::each_walks_its_own_round`, which is off by default.
+- **Still standing:** bodies that would need more than 16 seconds, and those without room.
+- **Trap:** a round that is not a whole number of 8 seconds does not close, because the drift in `sea_look.rs` counts in eights.
 
 ## Body shape (`skin.rs`)
 

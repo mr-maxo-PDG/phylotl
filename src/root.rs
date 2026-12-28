@@ -3,7 +3,7 @@ use crate::history::{Canvas, Made, CH, CW};
 use crate::law::Powers;
 use crate::rng::{fbm, noise, Rng};
 use crate::small::{Foliage, Leaf, Twig};
-use crate::traffic::{cell, node, settle, smoothed, way_from, Hub, Places, Used, Ways, GN};
+use crate::traffic::{cell, node, settle_lazy, smoothed, way_from, Hub, Places, Used, Ways};
 use std::collections::BTreeMap;
 
 const SHARE_OF_WORLDS_WITH_STOCKS: f32 = 0.8;
@@ -95,6 +95,9 @@ impl Stock {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limb { pub a: (f32, f32), pub b: (f32, f32), pub r: f32 }
 
 struct Stretch { a: (f32, f32), b: (f32, f32), r: f32, far_r: f32, along: f32 }
 
@@ -211,16 +214,16 @@ fn send_down(wood: &mut Wood, who: &Stock, tops: &[usize], rng: &mut Rng) {
     let salt = 0x710 + who.shoots[0].foot as u64;
     let sites = water_reached(wood.c, tops, who, rng);
     if sites.len() < 6 { return; }
-    let mut ease: Vec<f32> = (0..GN).map(|n| {
+    let feet: Vec<usize> = who.shoots.iter().map(|s| node(s.foot as f32, tops[s.foot] as f32 + 3.0)).collect();
+    let hubs: Vec<Hub> = who.shoots.iter().zip(&feet).map(|(s, at)| Hub { at: *at, weight: (s.thick_cells / who.thick_cells).powf(1.0 / THICKNESS_KEPT_WHEN_FLOW_PARTS) }).collect();
+    let canvas = &*wood.c;
+    let used = settle_lazy(&who.dear, &sites, &hubs, who.gathers, |n| {
         let i = cell(n);
         let (x, y) = (i % CW, i / CW);
         if y < tops[x] { return 0.0; }
         let uneven = (0.35 + 1.3 * fbm(seed ^ salt, x as f32 / 60.0, y as f32 / 60.0)).powf(2.0 * who.winds);
-        uneven * wood.c.of(i).map_or(0.12, |m| (-1.4 * m.hard).exp())
-    }).collect();
-    let feet: Vec<usize> = who.shoots.iter().map(|s| node(s.foot as f32, tops[s.foot] as f32 + 3.0)).collect();
-    let hubs: Vec<Hub> = who.shoots.iter().zip(&feet).map(|(s, at)| Hub { at: *at, weight: (s.thick_cells / who.thick_cells).powf(1.0 / THICKNESS_KEPT_WHEN_FLOW_PARTS) }).collect();
-    let used = settle(&mut ease, &who.dear, &sites, &hubs, who.gathers);
+        uneven * canvas.of(i).map_or(0.12, |m| (-1.4 * m.hard).exp())
+    });
     let below = |x: f32, y: f32| x > 1.0 && x < CW as f32 - 2.0 && y < CH as f32 - 1.0 && y > tops[x as usize] as f32;
     let hollow = who.rotten && who.thick_cells > THINNEST_THAT_ROTS_HOLLOW_CELLS;
     let ends = wood.lay_network(&used, &feet, feet[0], who.thick_cells, sites.len() as f32, hollow, below);
@@ -248,14 +251,13 @@ fn send_up(wood: &mut Wood, who: &Stock, s: &Shoot, tops: &[usize], rng: &mut Rn
     let foot = node(s.foot as f32, top + 3.0);
     let sites = light_reached(who, s, top, rng);
     let wave = 50.0f32.max(0.9 * s.thick_cells);
-    let mut ease: Vec<f32> = (0..GN).map(|n| {
+    let used = settle_lazy(&Ways { along: 1.6, upright: 1.0, slanting: 1.0 }, &sites, &[Hub { at: foot, weight: 1.0 }], who.gathers, |n| {
         let i = cell(n);
         let (x, y) = (i % CW, i / CW);
         let by_the_foot = x.abs_diff(s.foot) < 8 && (y as f32) < top + 8.0;
         if y >= tops[x] && !by_the_foot { return 0.0; }
         (0.4 + 1.2 * fbm(seed ^ 0x720, x as f32 / wave, y as f32 / wave)).powf(1.6 * who.winds)
-    }).collect();
-    let used = settle(&mut ease, &Ways { along: 1.6, upright: 1.0, slanting: 1.0 }, &sites, &[Hub { at: foot, weight: 1.0 }], who.gathers);
+    });
     let hollow = who.rotten && s.thick_cells > THINNEST_THAT_ROTS_HOLLOW_CELLS;
     let in_the_air = |x: f32, y: f32| x > 1.0 && y > 1.0 && x < CW as f32 - 2.0 && y < tops[x as usize] as f32;
     let ends = wood.lay_network(&used, &[foot], foot, s.thick_cells, sites.len() as f32, hollow, |x, y| x > 1.0 && y > 1.0 && x < CW as f32 - 2.0 && y < CH as f32 - 2.0);
@@ -330,6 +332,8 @@ pub fn raise(c: &mut Canvas, who: &Stock, kind: u8, rng: &mut Rng) -> usize {
             Stage::Fallen => fell(&mut wood, who, s, &tops, rng),
         }
     }
+    let limbs: Vec<Limb> = wood.stretches.iter().map(|(s, _)| Limb { a: s.a, b: s.b, r: 0.5 * (s.r + s.far_r) }).collect();
+    wood.c.limbs.extend(limbs);
     wood.rot();
     for s in &who.shoots {
         let rotten = who.rotten || s.stage != Stage::Growing;
@@ -346,7 +350,7 @@ fn thickest_borne(pull: f32, tube: f32) -> f32 {
     (solid * (1.0 + (BORNE_BY_A_TUBE_OVER_SOLID - 1.0) * tube)).min(THICKEST_OVER_CANVAS * CW as f32)
 }
 
-pub fn overgrow(c: &mut Canvas, seed: u64) -> usize {
+pub fn overgrow(c: &mut Canvas, land: &crate::land::Land, seed: u64) -> usize {
     let mut rng = Rng::new(seed ^ 0x700D);
     if rng.unit() > SHARE_OF_WORLDS_WITH_STOCKS || c.kinds.len() > 250 { return 0; }
     let dyed = [[138.0, 96.0, 62.0], [112.0, 70.0, 84.0], [168.0, 146.0, 108.0], [84.0, 92.0, 78.0], [150.0, 78.0, 54.0]][(rng.unit() * 5.0) as usize % 5];
@@ -354,7 +358,7 @@ pub fn overgrow(c: &mut Canvas, seed: u64) -> usize {
     let many = 1 + (MOST_STOCKS * rng.unit()) as usize;
     let giant = rng.unit() < SHARE_OF_WORLDS_WITH_A_GIANT;
     let tops = c.ground_tops();
-    let pull = crate::land::Land::born(seed).gravity();
+    let pull = land.gravity();
     (0..many).map(|k| {
         let least = if k == 0 && giant { THINNEST_GIANT_CELLS } else { THINNEST_CELLS };
         let tube = if k == 0 { rng.unit() } else { 0.0 };
@@ -370,11 +374,11 @@ pub fn overgrow(c: &mut Canvas, seed: u64) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn planted(seed: u64, stages: &[Stage], rotten: bool) -> (Canvas, u8, Stock) {
-        let mut c = Canvas::make(seed);
+        let mut c = crate::tests::plain_canvas(seed).clone();
         let kind = c.add_kind(Made::Root, [120.0; 3], BARK_HARDNESS);
         let mut rng = Rng::new(9);
         let mut who = Stock::born(60.0, 0.5 * CW as f32, &mut rng);
@@ -382,6 +386,11 @@ mod tests {
         who.shoots = stages.iter().enumerate().map(|(k, stage)| Shoot { foot: CW / 4 * (k + 1), thick_cells: 60.0, stage: *stage }).collect();
         raise(&mut c, &who, kind, &mut rng);
         (c, kind, who)
+    }
+
+    pub fn overgrown(seed: u64) -> &'static Canvas {
+        static OVERGROWN: crate::tests::GrownOnce<Canvas> = crate::tests::GrownOnce::new();
+        OVERGROWN.world(seed, || { let mut c = crate::tests::plain_canvas(seed).clone(); overgrow(&mut c, &crate::land::Land::born(seed), seed); c })
     }
 
     fn joined_to(c: &Canvas, kind: u8, start: usize) -> Vec<bool> {
@@ -397,7 +406,7 @@ mod tests {
     #[test]
     fn several_shoots_stand_on_one_root_network() {
         for seed in [521, 833, 28] {
-            let tops = Canvas::make(seed).tops();
+            let tops = crate::tests::plain_canvas(seed).tops();
             let (c, kind, who) = planted(seed, &[Stage::Growing; 3], false);
             let foot = |s: &Shoot| (tops[s.foot] + 4) * CW + s.foot;
             let one = joined_to(&c, kind, foot(&who.shoots[0]));
@@ -409,7 +418,7 @@ mod tests {
     fn a_growing_shoot_rises_and_a_fallen_one_lies_on_the_land() {
         const LEVEL_ROW: usize = 480;
         let above = |stage: Stage| {
-            let mut c = Canvas::make(521);
+            let mut c = crate::tests::plain_canvas(521).clone();
             let kind = c.add_kind(Made::Root, [120.0; 3], BARK_HARDNESS);
             for i in 0..CW * CH { c.mat[i] = u8::from(i / CW >= LEVEL_ROW); }
             let mut rng = Rng::new(9);
@@ -428,9 +437,25 @@ mod tests {
     }
 
     #[test]
+    fn trunks_grow_by_the_gravity_they_are_given_and_not_by_the_seed_s_own() {
+        let wood = |seed: u64, pull: f32| {
+            let land = crate::land::Land { pull, ..crate::land::Land::born(seed) };
+            let mut c = crate::tests::plain_canvas(seed).clone();
+            let bare = c.kinds.len();
+            overgrow(&mut c, &land, seed);
+            let kind = c.kinds.len() as u8;
+            if c.kinds.len() == bare { 0 } else { c.mat.iter().zip(&c.wall).filter(|(m, w)| **m == kind || **w == kind).count() }
+        };
+        let (light, heavy) = crate::tests::in_many_worlds(12, |seed| (wood(seed, 0.0), wood(seed, 1.0)))
+            .into_iter()
+            .fold((0usize, 0usize), |(l, h), (_, (a, b))| (l + a, h + b));
+        assert!(light as f32 > 1.3 * heavy as f32, "{light} cells of wood in light worlds, {heavy} in heavy ones");
+    }
+
+    #[test]
     fn some_worlds_hold_wood_thicker_than_a_hundred_cells() {
-        let widest = |seed: u64| { let mut c = Canvas::make(seed); overgrow(&mut c, seed); let kind = c.kinds.len() as u8; let tops = c.ground_tops(); (0..CW).map(|x| x + (tops[x].min(CH - 9) + 8) * CW).filter(|i| c.mat[*i] == kind || c.wall[*i] == kind).count() };
-        let wide = (1..13).filter(|seed| widest(*seed) > 100).count();
+        let widest = |seed: u64| { let c = overgrown(seed); let kind = c.kinds.len() as u8; let tops = c.ground_tops(); (0..CW).map(|x| x + (tops[x].min(CH - 9) + 8) * CW).filter(|i| c.mat[*i] == kind || c.wall[*i] == kind).count() };
+        let wide = crate::tests::in_many_worlds(12, widest).into_iter().filter(|(_, w)| *w > 100).count();
         assert!(wide >= 3, "{wide} of 12 worlds");
     }
 }

@@ -1,10 +1,12 @@
 //! What a body is made of inside, and how that lets it move. No part is placed: each grows by `adapt`
 //! where its own work is done and wastes away where it is not.
-use crate::body::{Body, Life, Node};
+use crate::brush::Plant;
+use crate::body::{Body, Life, Node, Rest};
 use crate::ground::{at, Cell, Ground, H, W};
 use crate::law::{adapt, Powers, Rates};
 use crate::rng::hash;
-use crate::wind::{Wind, ROUND_SECONDS};
+use crate::swing::{self, Round, Stem};
+use crate::wind::{metres_per_cell, Wind, ROUND_SECONDS};
 use std::f32::consts::TAU;
 
 /// Moves what the net carries; breaks down matter; holds what is kept back; ripens young.
@@ -109,17 +111,20 @@ pub fn fine(b: &Body, parts: usize) -> Body {
     let mut f = b.clone();
     f.n.iter_mut().for_each(|n| n.link.clear());
     // A link leaves a node along the line its two ends make; at a fork each goes its own way.
-    let lean = |i: usize, to: usize| {
-        let n = &b.n[i];
-        let (dx, dy) = (b.n[to].x - n.x, b.n[to].y - n.y);
-        match n.link.iter().find(|c| **c as usize != to) {
-            Some(c) if n.link.len() == 2 => { let a = &b.n[*c as usize]; ((b.n[to].x - a.x) * 0.5, (b.n[to].y - a.y) * 0.5) }
-            _ => (dx, dy),
+    type Placed = fn(&Node) -> (f32, f32);
+    let (now, rest): (Placed, Placed) = (|n| (n.x, n.y), |n| { let still = n.rest(); (still.x, still.y) });
+    let lean = |of: Placed, i: usize, to: usize| {
+        let (n, there) = (of(&b.n[i]), of(&b.n[to]));
+        match b.n[i].link.iter().find(|c| **c as usize != to) {
+            Some(c) if b.n[i].link.len() == 2 => { let a = of(&b.n[*c as usize]); ((there.0 - a.0) * 0.5, (there.1 - a.1) * 0.5) }
+            _ => (there.0 - n.0, there.1 - n.1),
         }
     };
     for i in 0..b.n.len() { if !b.n[i].alive { continue; } for &c in b.n[i].link.iter().filter(|c| **c as usize > i) {
         let j = c as usize;
-        let (p, q, a, z) = (&b.n[i], &b.n[j], lean(i, j), lean(j, i));
+        let (p, q) = (&b.n[i], &b.n[j]);
+        let ends = |of: Placed| (of(p), of(q), lean(of, i, j), lean(of, j, i));
+        let (posed, still) = (ends(now), (p.grew.is_some() || q.grew.is_some()).then(|| ends(rest)));
         let mut last = i;
         for k in 1..=parts {
             let to = if k == parts { j } else {
@@ -129,8 +134,9 @@ pub fn fine(b: &Body, parts: usize) -> Body {
                 let mix = |a: f32, b: f32| a + (b - a) * t;
                 let mut m = p.clone();
                 m.link.clear();
-                m.x = h0 * p.x + h1 * a.0 + h2 * q.x - h3 * z.0;
-                m.y = h0 * p.y + h1 * a.1 + h2 * q.y - h3 * z.1;
+                let curve = |(p, q, a, z): ((f32, f32), (f32, f32), (f32, f32), (f32, f32))| (h0 * p.0 + h1 * a.0 + h2 * q.0 - h3 * z.0, h0 * p.1 + h1 * a.1 + h2 * q.1 - h3 * z.1);
+                (m.x, m.y) = curve(posed);
+                m.grew = still.map(|ends| { let (x, y) = curve(ends); Rest { x, y, r: mix(p.rest().r, q.rest().r), mirrored: p.rest().mirrored } });
                 (m.r, m.way, m.flux, m.fat) = (mix(p.r, q.r), mix(p.way, q.way), mix(p.flux, q.flux), mix(p.fat, q.fat));
                 (m.inner.hard, m.inner.flex, m.inner.brawn) = (mix(p.inner.hard, q.inner.hard), mix(p.inner.flex, q.inner.flex), mix(p.inner.brawn, q.inner.brawn));
                 m.air = p.air && q.air;
@@ -157,8 +163,13 @@ impl Life {
     /// Every body as it stands at `t`, 0..1 of one slow round of the wind that ends where it began.
     pub fn sway(&self, g: &Ground, t: f32) -> Life { self.blown(g, &Wind::of(g, ROUND_SECONDS), t * ROUND_SECONDS) }
 
-    pub fn blown(&self, g: &Ground, wind: &Wind, sec: f32) -> Life {
-        Life { bodies: self.bodies.iter().enumerate().map(|(i, b)| if b.alive { b.sway(g, wind, sec, i) } else { b.clone() }).collect(), tick: self.tick, wind: self.wind, lay: Default::default(), shut: vec![] }
+    pub fn blown(&self, g: &Ground, wind: &Wind, sec: f32) -> Life { self.swings(g, wind, sec).at(sec) }
+}
+
+impl Swings<'_> {
+    pub fn at(&self, sec: f32) -> Life {
+        let (life, g, wind) = (self.life, self.g, self.wind);
+        Life { bodies: life.bodies.iter().zip(&self.of_each).enumerate().map(|(i, (b, limbs))| if b.alive { b.sway(g, wind, sec, i, limbs) } else { b.clone() }).collect(), tick: life.tick, wind: life.wind, lay: Default::default(), shut: vec![] }
     }
 }
 
@@ -166,16 +177,40 @@ impl Life {
 pub struct Throb { pub heart: usize, pub hz: f32, pub swell: f32 }
 
 #[derive(Clone, Copy)]
-enum Felt { Now, Extreme { gust: f32, stroke: f32 } }
+enum Felt { At(f32), Extreme { farthest_right: bool, stroke: f32 } }
+
+pub struct Swings<'a> { life: &'a Life, g: &'a Ground, wind: &'a Wind, of_each: Vec<Limbs> }
+
+#[derive(Default)]
+struct Limbs { on: Vec<usize>, branches: Vec<Vec<usize>>, bends: Vec<Vec<f32>>, farthest: Vec<[f32; 2]>, rooms: Vec<f32> }
+
+const MOST_BODIES_AT_ONCE: usize = 4;
+const AIR_METRES_A_SECOND_OF_ONE_PUSH: f32 = 3.5;
+const WATER_METRES_A_SECOND_OF_ONE_PUSH: f32 = 0.65;
+
+impl Life {
+    pub fn swings<'a>(&'a self, g: &'a Ground, wind: &'a Wind, secs: f32) -> Swings<'a> {
+        let share = self.bodies.len().div_ceil(MOST_BODIES_AT_ONCE).max(1);
+        let of_each = std::thread::scope(|t| {
+            let parts: Vec<_> = self.bodies.chunks(share).enumerate().map(|(k, part)| t.spawn(move || part.iter().enumerate().map(|(i, b)| if b.alive && b.walk.is_none() { b.limbs(g, wind, secs, k * share + i) } else { Limbs::default() }).collect::<Vec<_>>())).collect();
+            parts.into_iter().flat_map(|p| p.join().expect("every limb swings")).collect()
+        });
+        Swings { life: self, g, wind, of_each }
+    }
+}
+
+fn water_above(g: &Ground, x: usize, y: usize) -> (f32, f32) {
+    let deep = (0..=y).take_while(|d| g.cell[at(x, y - d)] == Cell::Water).count();
+    (1.0 - g.shut[at(x, y.saturating_sub(deep))], deep as f32)
+}
+
+struct Free { free: Vec<usize>, on: Vec<usize>, branches: Vec<Vec<usize>> }
 
 impl Body {
-    /// Limbs held at one end only turn at every node by load over what resists it, so they give most at their joints.
-    fn sway(&self, g: &Ground, wind: &Wind, sec: f32, who: usize) -> Body {
-        if self.walk.is_some() { let mut b = self.stride_at(g, sec); b.pulse(wind, sec, who); return b; }
-        let mut b = self.clone();
-        let len = b.n.len();
-        let mut deg: Vec<usize> = b.n.iter().map(|n| if n.alive { n.link.len() } else { 0 }).collect();
-        let held: Vec<bool> = b.n.iter().map(|n| !n.air || n.run == 0.0).collect();
+    fn free(&self) -> Free {
+        let len = self.n.len();
+        let mut deg: Vec<usize> = self.n.iter().map(|n| if n.alive { n.link.len() } else { 0 }).collect();
+        let held: Vec<bool> = self.n.iter().map(|n| !n.air || n.run == 0.0).collect();
         // Taking loose ends off until none is left leaves what is gripped at both ends, which stays put.
         let mut free: Vec<usize> = (0..len).filter(|i| deg[*i] == 1 && !held[*i]).collect();
         let (mut on, mut gone, mut k) = (vec![usize::MAX; len], vec![false; len], 0);
@@ -183,47 +218,152 @@ impl Body {
             let i = free[k];
             k += 1;
             gone[i] = true;
-            let Some(p) = b.n[i].link.iter().map(|c| *c as usize).find(|c| !gone[*c]) else { continue };
+            let Some(p) = self.n[i].link.iter().map(|c| *c as usize).find(|c| !gone[*c]) else { continue };
             on[i] = p;
             deg[p] -= 1;
             if deg[p] == 1 && !held[p] { free.push(p); }
         }
-        let (mut m, mut mx, mut my) = (vec![0.0f32; len], vec![0.0f32; len], vec![0.0f32; len]);
+        // A branch turns as one: where any of it would meet rock, all of it turns less.
+        let mut branches: Vec<Vec<usize>> = vec![];
+        let mut whose = vec![usize::MAX; len];
+        for &i in free.iter().rev().filter(|i| on[**i] != usize::MAX) {
+            if whose[on[i]] == usize::MAX { branches.push(vec![]); whose[i] = branches.len() - 1; } else { whose[i] = whose[on[i]]; }
+            branches[whose[i]].push(i);
+        }
+        Free { free, on, branches }
+    }
+
+    pub fn branches_as_plants(&self) -> Vec<Plant> {
+        let Free { on, branches, .. } = self.free();
+        let mut place = vec![0usize; self.n.len()];
+        branches.iter().map(|branch| {
+            let foot = &self.n[on[branch[0]]];
+            let mut plant = Plant { at: vec![(foot.x, foot.y)], from: vec![0], half_wide: vec![foot.r], hard: self.t.stiff, in_water: false };
+            for (k, &i) in branch.iter().enumerate() {
+                place[i] = k + 1;
+                plant.from.push(if k == 0 { 0 } else { place[on[i]] });
+                plant.at.push((self.n[i].x, self.n[i].y));
+                plant.half_wide.push(self.n[i].r);
+            }
+            plant
+        }).collect()
+    }
+
+    fn limbs(&self, g: &Ground, wind: &Wind, secs: f32, who: usize) -> Limbs {
+        let len = self.n.len();
+        let Free { free, on, branches } = self.free();
+        let (mut m, mut mx, mut my, mut reach) = (vec![0.0f32; len], vec![0.0f32; len], vec![0.0f32; len], vec![0.0f32; len]);
         for &i in &free {
             let n = &self.n[i];
             let a = (n.r / self.s).sq() + (0.8 * n.fringe + n.inner.organ[POD]) * (n.s / self.s).sq();
             m[i] += a; mx[i] += a * n.x; my[i] += a * n.y;
-            if on[i] != usize::MAX { let p = on[i]; m[p] += m[i]; mx[p] += mx[i]; my[p] += my[i]; }
+            if on[i] != usize::MAX {
+                let p = on[i];
+                m[p] += m[i]; mx[p] += mx[i]; my[p] += my[i];
+                reach[p] = reach[p].max(reach[i] + (n.x - self.n[p].x).hypot(n.y - self.n[p].y));
+            }
         }
-        let mut turn = vec![0.0f32; len];
+        let metres = metres_per_cell(g);
+        let comes_round = wind.round_seconds > 0.0;
+        let many = 1 + ((if comes_round { wind.round_seconds } else { secs }) * swing::LOOKS_PER_SECOND).round() as usize - usize::from(comes_round);
+        let (mut bends, mut turned) = (vec![vec![]; len], vec![vec![]; len]);
         let s = self.t.stiff;
-        // A branch turns as one: where any of it would meet rock, all of it turns less.
-        let mut branch: Vec<Vec<usize>> = vec![];
-        let mut whose = vec![usize::MAX; len];
-        for &i in free.iter().rev().filter(|i| on[**i] != usize::MAX) {
-            if whose[on[i]] == usize::MAX { branch.push(vec![]); whose[i] = branch.len() - 1; } else { whose[i] = whose[on[i]]; }
-            branch[whose[i]].push(i);
-        }
-        for limb in &branch { let mut bent_by = |k: f32, felt: Felt| limb.iter().all(|&i| {
+        for &i in branches.iter().flatten() {
             let p = on[i];
             let (n, o) = (&self.n[i], &self.n[p]);
-            let c = at((n.x as usize).clamp(1, W - 2), (n.y as usize).clamp(1, H - 2));
-            let wet = g.cell[c] == Cell::Water;
+            let (x, y) = ((n.x as usize).clamp(1, W - 2), (n.y as usize).clamp(1, H - 2));
+            let wet = g.cell[at(x, y)] == Cell::Water;
             // The larger a thing is, the less of its own weight the wind is.
-            let gust = self.s.max(0.5).powf(-0.6) * (if let Felt::Extreme { gust, .. } = felt { gust } else { wind.push(n.x, sec) }) * if wet { 0.9 } else { 1.0 - 0.9 * g.shut[c] };
+            let light = self.s.max(0.5).powf(-0.6);
+            let (open, deep) = if wet { water_above(g, x, y) } else { (0.0, 0.0) };
+            let blown = |sec: f32| if wet { wind.swell(n.x, open, deep, sec).0 / WATER_METRES_A_SECOND_OF_ONE_PUSH } else { wind.push(n.x, sec) * (1.0 - 0.9 * g.shut[at(x, y)]) };
+            let push = |sec: f32| light * (blown(sec) + wind.touch.at(n.x, n.y, sec).0);
+            let pushes: Vec<f32> = (0..many).map(|k| push(k as f32 / swing::LOOKS_PER_SECOND)).collect();
             let weight = if wet { -0.12 } else { 0.40 };
             let (cx, cy) = ((mx[i] - m[i] * o.x) / self.s, (my[i] - m[i] * o.y) / self.s);
-            let load = (cx * weight - cy * gust) / ((n.r / self.s).cube() * 9.0 + 2.0 * (n.s / self.s).cube());
+            let resists = (n.r / self.s).cube() * 9.0 + 2.0 * (n.s / self.s).cube();
             // The joint is in the node behind: what turns is the limb beyond it.
-            let give = 0.010 + 0.10 * (1.0 - s).sq() + 0.34 * o.inner.flex * (1.15 - s) + if wet { 0.05 } else { 0.0 };
+            let give = 0.7 * (0.010 + 0.10 * (1.0 - s).sq() + 0.34 * o.inner.flex * (1.15 - s) + if wet { 0.05 } else { 0.0 });
+            let long = reach[i] + (n.x - o.x).hypot(n.y - o.y);
+            let (round, one_push) = if wet { (Round::Water, WATER_METRES_A_SECOND_OF_ONE_PUSH) } else { (Round::Air, AIR_METRES_A_SECOND_OF_ONE_PUSH) };
+            let stem = Stem::of(long * metres, n.r * metres, s, round, one_push);
+            let before: Vec<f32> = if turned[p].is_empty() { vec![0.0; many] } else { std::mem::take(&mut turned[p]) };
+            let carried = swing::speeds(&before, comes_round);
+            let reach = cx.hypot(cy);
+            let bend = stem.leans(&pushes, give, comes_round, |f| {
+                let (sn, cs) = (before[f.look] + f.lean).sin_cos();
+                let held_back = f.held_back + stem.push_lost_per_radian_a_second * carried[f.look];
+                let load = (cx * weight - (cx * sn + cy * cs) * f.push - reach * held_back) / resists;
+                give * load / (1.0 + load.abs())
+            });
+            turned[i] = before.iter().zip(&bend).map(|(a, b)| a + b).collect();
+            turned[p] = before;
+            bends[i] = bend;
+        }
+        for (k, branch) in branches.iter().enumerate() {
+            let Some(given) = wind.brush.given_to_a_limb(who, k) else { continue };
+            for look in 0..many {
+                let turns = given.turns(look as f32 / swing::LOOKS_PER_SECOND);
+                for (part, i) in branch.iter().enumerate() { bends[*i][look] += turns[part + 1]; }
+            }
+        }
+        let farthest = bends.iter().map(|b: &Vec<f32>| b.iter().fold([0.0f32; 2], |f, v| [f[0].min(*v), f[1].max(*v)])).collect();
+        let mut limbs = Limbs { on, branches, bends, farthest, rooms: vec![] };
+        limbs.rooms = self.rooms((g, wind, who), &limbs, many);
+        limbs
+    }
+
+    fn rooms(&self, place: (&Ground, &Wind, usize), limbs: &Limbs, looks: usize) -> Vec<f32> {
+        let (mut b, mut turn) = (self.clone(), vec![0.0f32; self.n.len()]);
+        limbs.branches.iter().map(|limb| {
+            let mut room = 1.0f32;
+            for farthest_right in [false, true] { for stroke in [-1.0, 1.0] {
+                let steps = STEPS_THAT_FIND_THIN_ROCK as f32;
+                let clear = (1..=STEPS_THAT_FIND_THIN_ROCK).take_while(|k| self.bent_by(&mut b, &mut turn, place, (limbs, limb), *k as f32 / steps, Felt::Extreme { farthest_right, stroke })).count();
+                room = room.min(clear as f32 / steps);
+            } }
+            for look in 0..looks { room = self.fits(&mut b, &mut turn, place, (limbs, limb), room, look as f32 / swing::LOOKS_PER_SECOND); }
+            room
+        }).collect()
+    }
+
+    /// Limbs held at one end only turn at every node by load over what resists it, so they give most at their joints.
+    fn sway(&self, g: &Ground, wind: &Wind, sec: f32, who: usize, limbs: &Limbs) -> Body {
+        if self.walk.is_some() { let mut b = self.stride_at(g, sec); b.pulse(wind, sec, who); b.keep_the_rest_of(self); return b; }
+        let (mut b, mut turn) = (self.clone(), vec![0.0f32; self.n.len()]);
+        for (limb, room) in limbs.branches.iter().zip(&limbs.rooms) { self.fits(&mut b, &mut turn, (g, wind, who), (limbs, limb), *room, sec); }
+        b.pulse(wind, sec, who);
+        b.keep_the_rest_of(self);
+        b
+    }
+
+    fn fits(&self, b: &mut Body, turn: &mut [f32], place: (&Ground, &Wind, usize), limb: (&Limbs, &[usize]), room: f32, sec: f32) -> f32 {
+        if self.bent_by(b, turn, place, limb, room, Felt::At(sec)) { return room; }
+        let (mut fits, mut meets_rock) = (0.0f32, room);
+        for _ in 0..HALVINGS_TO_FIND_ROOM {
+            let half = 0.5 * (fits + meets_rock);
+            if self.bent_by(b, turn, place, limb, half, Felt::At(sec)) { fits = half; } else { meets_rock = half; }
+        }
+        self.bent_by(b, turn, place, limb, fits, Felt::At(sec));
+        fits
+    }
+
+    fn bent_by(&self, b: &mut Body, turn: &mut [f32], (g, wind, who): (&Ground, &Wind, usize), (limbs, limb): (&Limbs, &[usize]), share: f32, felt: Felt) -> bool {
+        let s = self.t.stiff;
+        limb.iter().all(|&i| {
+            let p = limbs.on[i];
+            let (n, o) = (&self.n[i], &self.n[p]);
+            let (blown, stroke) = match felt {
+                Felt::At(sec) => (swing::at(&limbs.bends[i], sec, wind.round_seconds > 0.0), (TAU * wind.stroke(self.s) * sec + 0.30 * n.way / self.s + who as f32).sin()),
+                Felt::Extreme { farthest_right, stroke } => (limbs.farthest[i][usize::from(farthest_right)], stroke),
+            };
             // Limbs with something to pull on move by themselves, one after another along the body.
-            let own = 0.45 * o.inner.flex * (1.0 - s).sq() * if let Felt::Extreme { stroke, .. } = felt { stroke } else { (TAU * wind.stroke(self.s) * sec + 0.30 * n.way / self.s + who as f32).sin() };
-            let bend = 0.7 * give * load / (1.0 + load.abs()) + own;
-            let a = turn[p] + bend * k;
+            let own = 0.45 * o.inner.flex * (1.0 - s).sq() * stroke;
+            let a = turn[p] + (blown + own) * share;
             let (dx, dy) = (n.x - o.x, n.y - o.y);
             let (x, y) = (b.n[p].x + dx * a.cos() - dy * a.sin(), b.n[p].y + dx * a.sin() + dy * a.cos());
-            let (x, y) = if k == 0.0 { (x.clamp(3.0, W as f32 - 4.0), y.clamp(3.0, H as f32 - 5.0)) } else { (x, y) };
-            if k > 0.0 && !(x > 3.0 && y > 3.0 && x < W as f32 - 4.0 && y < H as f32 - 5.0 && g.open(at(x as usize, y as usize))) { return false; }
+            let (x, y) = if share == 0.0 { (x.clamp(3.0, W as f32 - 4.0), y.clamp(3.0, H as f32 - 5.0)) } else { (x, y) };
+            if share > 0.0 && !(x > 3.0 && y > 3.0 && x < W as f32 - 4.0 && y < H as f32 - 5.0 && g.open(at(x as usize, y as usize))) { return false; }
             turn[i] = a;
             let d = n.dir;
             let q = &mut b.n[i];
@@ -231,23 +371,12 @@ impl Body {
             q.y = y;
             q.dir = (d.0 * a.cos() - d.1 * a.sin(), d.0 * a.sin() + d.1 * a.cos());
             true
-        });
-            let mut room = 1.0f32;
-            for gust in wind.weakest_and_strongest_push() { for stroke in [-1.0, 1.0] {
-                let steps = STEPS_THAT_FIND_THIN_ROCK as f32;
-                let clear = (1..=STEPS_THAT_FIND_THIN_ROCK).take_while(|k| bent_by(*k as f32 / steps, Felt::Extreme { gust, stroke })).count();
-                room = room.min(clear as f32 / steps);
-            } }
-            if bent_by(room, Felt::Now) { continue; }
-            let (mut fits, mut meets_rock) = (0.0f32, room);
-            for _ in 0..HALVINGS_TO_FIND_ROOM {
-                let half = 0.5 * (fits + meets_rock);
-                if bent_by(half, Felt::Now) { fits = half; } else { meets_rock = half; }
-            }
-            bent_by(fits, Felt::Now);
-        }
-        b.pulse(wind, sec, who);
-        b
+        })
+    }
+
+    pub fn keep_the_rest_of(&mut self, grown: &Body) {
+        for (n, was) in self.n.iter_mut().zip(&grown.n) { n.grew = Some(was.rest()); }
+        for i in self.parts_turned_over_since(grown) { if let Some(rest) = &mut self.n[i].grew { rest.mirrored = !rest.mirrored; } }
     }
 
     pub fn throb(&self, wind: &Wind) -> Option<Throb> {

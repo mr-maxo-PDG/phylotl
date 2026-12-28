@@ -22,13 +22,13 @@ pub struct Hub { pub at: usize, pub weight: f32 }
 pub fn cell(n: usize) -> usize { n / GW * 2 * CW + n % GW * 2 }
 pub fn node(x: f32, y: f32) -> usize { (y.max(2.0) as usize / 2).min(GH - 2) * GW + (x.max(2.0) as usize / 2).min(GW - 2) }
 
-fn trodden(k: &[f32], dear: &Ways, sites: &[usize], hub: usize) -> Used {
-    let (mut far, mut next) = (vec![u32::MAX; GN], vec![u32::MAX; GN]);
+fn trodden_lazy(k: &mut [f32], init: &impl Fn(usize) -> f32, dear: &Ways, sites: &[usize], hub: usize, far: &mut [u32], next: &mut [u32], wanted: &[bool], want_count: usize, touched: &mut Vec<usize>) -> Used {
+    for &i in touched.iter() { far[i] = u32::MAX; next[i] = u32::MAX; }
+    touched.clear();
     let mut heap = BinaryHeap::from([Reverse((0u32, hub as u32))]);
     far[hub] = 0;
-    let mut wanted = vec![false; GN];
-    for s in sites { wanted[*s] = true; }
-    let mut waiting = wanted.iter().filter(|w| **w).count();
+    touched.push(hub);
+    let mut waiting = want_count;
     let diagonal = 1.41 * dear.slanting;
     let steps = [(-1i64, 0i64, dear.along), (1, 0, dear.along), (0, -1, dear.upright), (0, 1, dear.upright), (-1, -1, diagonal), (1, -1, diagonal), (-1, 1, diagonal), (1, 1, diagonal)];
     while let Some(Reverse((d, i))) = heap.pop() {
@@ -36,13 +36,21 @@ fn trodden(k: &[f32], dear: &Ways, sites: &[usize], hub: usize) -> Used {
         if d > far[i] { continue; }
         if d > TOO_FAR { break; }
         if wanted[i] { waiting -= 1; if waiting == 0 { break; } }
+        let (ix, iy) = ((i % GW) as i64, (i / GW) as i64);
         for (dx, dy, l) in steps {
-            let (a, b) = ((i % GW) as i64 + dx, (i / GW) as i64 + dy);
+            let (a, b) = (ix + dx, iy + dy);
             if a < 1 || b < 1 || a >= GW as i64 - 1 || b >= GH as i64 - 1 { continue; }
             let n = b as usize * GW + a as usize;
-            if k[n] == 0.0 { continue; }
-            let cost = d.saturating_add((l * 64.0 / k[n]) as u32 + 1);
-            if cost < far[n] { far[n] = cost; next[n] = i as u32; heap.push(Reverse((cost, n as u32))); }
+            let mut kn = k[n];
+            if kn < 0.0 { kn = init(n); k[n] = kn; }
+            if kn == 0.0 { continue; }
+            let cost = d.saturating_add((l * 64.0 / kn) as u32 + 1);
+            if cost < far[n] {
+                if far[n] == u32::MAX { touched.push(n); }
+                far[n] = cost;
+                next[n] = i as u32;
+                heap.push(Reverse((cost, n as u32)));
+            }
         }
     }
     let mut used = Used::new();
@@ -57,15 +65,47 @@ fn trodden(k: &[f32], dear: &Ways, sites: &[usize], hub: usize) -> Used {
     used
 }
 
+#[cfg(test)]
+fn trodden(k: &[f32], dear: &Ways, sites: &[usize], hub: usize) -> Used {
+    let mut k_copy = k.to_vec();
+    let (mut far, mut next) = (vec![u32::MAX; GN], vec![u32::MAX; GN]);
+    let mut wanted = vec![false; GN];
+    for s in sites { wanted[*s] = true; }
+    let want_count = wanted.iter().filter(|w| **w).count();
+    let mut touched = Vec::new();
+    trodden_lazy(&mut k_copy, &|_| 0.0, dear, sites, hub, &mut far, &mut next, &wanted, want_count, &mut touched)
+}
+
 pub fn settle(k: &mut [f32], dear: &Ways, sites: &[usize], hubs: &[Hub], gathers: f32) -> Used {
+    settle_with(k, &|_| 0.0, dear, sites, hubs, gathers)
+}
+
+pub fn settle_lazy(dear: &Ways, sites: &[usize], hubs: &[Hub], gathers: f32, init: impl Fn(usize) -> f32) -> Used {
+    let mut k = vec![-1.0f32; GN];
+    settle_with(&mut k, &init, dear, sites, hubs, gathers)
+}
+
+pub fn settle_with_cache(k: &mut [f32], dear: &Ways, sites: &[usize], hubs: &[Hub], gathers: f32, init: impl Fn(usize) -> f32) -> Used {
+    settle_with(k, &init, dear, sites, hubs, gathers)
+}
+
+fn settle_with(k: &mut [f32], init: &impl Fn(usize) -> f32, dear: &Ways, sites: &[usize], hubs: &[Hub], gathers: f32) -> Used {
     let mut last = Used::new();
     let all = sites.len() as f32 * hubs.iter().map(|h| h.weight).sum::<f32>();
+    let (mut far, mut next) = (vec![u32::MAX; GN], vec![u32::MAX; GN]);
+    let mut wanted = vec![false; GN];
+    for s in sites { wanted[*s] = true; }
+    let want_count = wanted.iter().filter(|w| **w).count();
+    let mut touched = Vec::with_capacity(4096);
     for _ in 0..ROUNDS_OF_USE {
         last = Used::new();
-        for h in hubs { for (link, f) in trodden(k, dear, sites, h.at) { *last.entry(link).or_insert(0.0) += f * h.weight; } }
+        for h in hubs { for (link, f) in trodden_lazy(k, init, dear, sites, h.at, &mut far, &mut next, &wanted, want_count, &mut touched) { *last.entry(link).or_insert(0.0) += f * h.weight; } }
         let mut borne: BTreeMap<usize, f32> = BTreeMap::new();
         for ((a, b), f) in &last { for n in [*a, *b] { *borne.entry(n).or_insert(0.0) += 0.5 * f; } }
-        for (n, f) in borne { k[n] = adapt(k[n], f / all, GAIN_OF_USE, gathers, 0.0); }
+        for (n, f) in borne {
+            if k[n] < 0.0 { k[n] = init(n); }
+            k[n] = adapt(k[n], f / all, GAIN_OF_USE, gathers, 0.0);
+        }
     }
     last
 }

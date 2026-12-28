@@ -10,6 +10,7 @@ use crate::wind::metres_per_cell;
 use std::f32::consts::TAU;
 
 const FRAMES_PER_SECOND: f32 = 30.0;
+const FRAMES_PLANNED_PAST_THE_ROUND: usize = 2;
 const EDGE: f32 = 5.0;
 pub const LIMB_PARTS: usize = 4;
 const MOST_PAIRS: usize = 14;
@@ -19,7 +20,19 @@ const BUD: f32 = 0.06;
 const FEWEST_NODES_TO_WALK: usize = 6;
 const LEAST_TASTE_FOR_MATTER_THAT_WALKS: f32 = 0.2;
 const BELLY_PARTS_HEARD: usize = 6;
-const TURN_SECONDS: f32 = 0.2;
+const SHARE_OF_THE_WAVE_THAT_IS_TRAVEL: f32 = 0.69;
+const TURNS_OVER_WITHIN_ITS_LENGTH: f32 = 0.12;
+const STRIDE_OF_A_CRAWLER_OVER_ITS_LENGTH: f32 = 0.15;
+const SHARE_OF_A_CRAWLERS_STRIDE_IT_MOVES: f32 = 0.45;
+const MOST_A_CRAWLER_STRETCHES: f32 = 0.25;
+const STEPS_OF_ALL_THAT_SWAYS_AS_IT_WALKS: f32 = 10.0 * TAU;
+const LIMBS_REACH_AHEAD: f32 = 0.8;
+const LEAST_WAY_OUT_OVER_ITS_LENGTH: f32 = 0.05;
+const SHARE_DRAWN_IN_WHERE_THERE_IS_NO_ROOM: f32 = 0.15;
+const STRETCHES_PER_SECOND: f32 = 0.25;
+const DRIFT_OF_ONE_THAT_HOLDS_ITS_PLACE_OVER_ITS_LENGTH: f32 = 0.05;
+const MOST_IT_HURRIES_TO_BE_HOME_IN_TIME: f32 = 1.5;
+const SECONDS_TO_REACH_ITS_PACE: f32 = 0.45;
 const COIL_THAT_CLOSES_A_RING: f32 = 0.6;
 const FEWEST_PARTS_IN_A_RING: usize = 8;
 const SPREAD_THAT_GROWS_ARMS: f32 = 0.5;
@@ -35,6 +48,9 @@ pub struct Spot { pub x: f32, pub y: f32, pub off: (f32, f32), pub ground: (f32,
 pub struct Lay {
     room: Vec<f32>,
     fare: Vec<f32>,
+    skin: Vec<bool>,
+    bare: Vec<f32>,
+    solid_bits: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,10 +66,23 @@ pub struct Touch { pub sec: f32, pub node: u32, pub x: f32, pub y: f32, pub carr
 struct Gait { high: f32, limb: f32, stride: f32, cycle: f32, wave: f32 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Moment { way: usize, head: f32, walked: f32, dip: f32, turned: f32 }
+struct Moment { head: f32, walked: f32, rolled: f32, dip: f32, drawn_in: f32 }
 
 #[derive(Clone, Debug, Default)]
-struct Course { ways: Vec<Vec<Spot>>, starts: Vec<f32>, moments: Vec<Moment> }
+struct Course { fits_its_round: bool, way: Vec<Spot>, folds: Vec<f32>, sets_out: f32, turns_over_within: f32, set_out_at: f32, goes_round: f32, moments: Vec<Moment> }
+
+impl Course {
+    fn frames_in_a_round(&self) -> usize { self.moments.len().saturating_sub(FRAMES_PLANNED_PAST_THE_ROUND) }
+
+    fn moment_at(&self, frame: usize) -> Option<&Moment> { self.moments.get(if frame < self.moments.len() { frame } else { frame % self.frames_in_a_round().max(1) }) }
+
+    fn in_step(&self, walked: f32, cycle: f32) -> f32 {
+        if self.goes_round <= 0.0 { return walked; }
+        self.set_out_at + (walked - self.set_out_at) * (self.goes_round / cycle).round() * cycle / self.goes_round
+    }
+
+    fn side_at(&self, place: f32) -> f32 { self.folds.iter().fold(self.sets_out, |side, fold| -side * ((place - fold) / self.turns_over_within.max(1e-3)).clamp(-1.0, 1.0)) }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Manner { #[default] Ripples, Rolls, Arms, Legs, Swims }
@@ -84,15 +113,38 @@ struct Told { by_eye: f32, by_feeler: f32, light: f32 }
 
 impl Lay {
     pub fn of(g: &Ground) -> Self {
-        let mut room: Vec<f32> = (0..N).map(|i| if g.solid(i) { 0.0 } else { 400.0 }).collect();
-        for i in W + 1..N - W - 1 { room[i] = room[i].min(room[i - 1] + 1.0).min(room[i - W] + 1.0).min(room[i - W - 1] + 1.414).min(room[i - W + 1] + 1.414); }
-        for i in (W + 1..N - W - 1).rev() { room[i] = room[i].min(room[i + 1] + 1.0).min(room[i + W] + 1.0).min(room[i + W + 1] + 1.414).min(room[i + W - 1] + 1.414); }
-        let surface = |i: usize| i > W && i < N - W && g.solid(i) && (g.open(i - W) || g.open(i + W) || g.open(i - 1) || g.open(i + 1));
-        let skin: Vec<bool> = (0..N).map(surface).collect();
-        let food: Vec<f32> = (0..N).map(|i| if skin[i] { g.dead[i] + g.film[i] } else { 0.0 }).collect();
-        let bare: Vec<f32> = skin.iter().map(|s| *s as u8 as f32).collect();
-        let (food, bare) = (blur(&food, W, H, 14), blur(&bare, W, H, 14));
-        Lay { room: blur(&room, W, H, 1), fare: food.iter().zip(&bare).map(|(f, b)| f / b.max(0.004)).collect() }
+        let mut lay = Lay::default();
+        lay.update(g);
+        lay
+    }
+
+    pub fn update(&mut self, g: &Ground) {
+        let words = N.div_ceil(64);
+        let mut changed = self.solid_bits.len() != words || self.room.is_empty();
+        if self.solid_bits.len() != words { self.solid_bits.resize(words, 0); }
+        for (w_idx, chunk) in g.cell.chunks(64).enumerate() {
+            let mut bits = 0u64;
+            for (k, c) in chunk.iter().enumerate() {
+                if matches!(c, Cell::Rock | Cell::Loose | Cell::Drip) { bits |= 1u64 << k; }
+            }
+            if self.solid_bits[w_idx] != bits {
+                self.solid_bits[w_idx] = bits;
+                changed = true;
+            }
+        }
+        if changed {
+            let mut room: Vec<f32> = (0..N).map(|i| if g.solid(i) { 0.0 } else { 400.0 }).collect();
+            for i in W + 1..N - W - 1 { room[i] = room[i].min(room[i - 1] + 1.0).min(room[i - W] + 1.0).min(room[i - W - 1] + 1.414).min(room[i - W + 1] + 1.414); }
+            for i in (W + 1..N - W - 1).rev() { room[i] = room[i].min(room[i + 1] + 1.0).min(room[i + W] + 1.0).min(room[i + W + 1] + 1.414).min(room[i + W - 1] + 1.414); }
+            let surface = |i: usize| i > W && i < N - W && g.solid(i) && (g.open(i - W) || g.open(i + W) || g.open(i - 1) || g.open(i + 1));
+            self.skin = (0..N).map(surface).collect();
+            let bare: Vec<f32> = self.skin.iter().map(|s| *s as u8 as f32).collect();
+            self.bare = blur(&bare, W, H, 14);
+            self.room = blur(&room, W, H, 1);
+        }
+        let food: Vec<f32> = (0..N).map(|i| if self.skin[i] { g.dead[i] + g.film[i] } else { 0.0 }).collect();
+        let food = blur(&food, W, H, 14);
+        self.fare = food.iter().zip(&self.bare).map(|(f, b)| f / b.max(0.004)).collect();
     }
 
     fn fare_toward(&self, from: &Spot, side: f32, reach: f32) -> f32 {
@@ -191,6 +243,11 @@ fn clear(g: &Ground, p: (f32, f32)) -> bool { inside_view(p.0, p.1) && g.open(at
 
 fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
+fn frame_at(sec: f32) -> usize {
+    const ROUNDING_LOSES_LESS_THAN_THIS_SHARE_OF_A_FRAME: f32 = 0.01;
+    (sec * FRAMES_PER_SECOND + ROUNDING_LOSES_LESS_THAN_THIS_SHARE_OF_A_FRAME) as usize
+}
+
 fn between(way: &[Spot], place: f32) -> Spot {
     let place = place.clamp(0.0, way.len() as f32 - 1.001).max(0.0);
     let (a, b, t) = (&way[place as usize], &way[(place as usize + 1).min(way.len() - 1)], place.fract());
@@ -198,9 +255,59 @@ fn between(way: &[Spot], place: f32) -> Spot {
     Spot { x: mix(a.x, b.x, t), y: mix(a.y, b.y, t), off, ground: (mix(a.ground.0, b.ground.0, t), mix(a.ground.1, b.ground.1, t)) }
 }
 
+struct Bouts { starts: [f32; 2], lasts: f32, never_rests: bool, seconds: f32 }
+
+impl Bouts {
+    fn of(seconds_going: f32, seconds: f32, never_rests: bool, luck: f32) -> Self {
+        let lasts = (0.5 * seconds_going + SECONDS_TO_REACH_ITS_PACE).min(0.5 * seconds);
+        let rests = (seconds - 2.0 * lasts).max(0.0);
+        let first = rests * (0.1 + 0.4 * luck);
+        Bouts { starts: [first, first + lasts + 0.4 * rests], lasts, never_rests, seconds }
+    }
+
+    fn pace(&self, sec: f32) -> f32 {
+        if self.never_rests { return 1.0; }
+        let one = |start: f32| (((sec - start) / SECONDS_TO_REACH_ITS_PACE).min((start + self.lasts - sec) / SECONDS_TO_REACH_ITS_PACE)).clamp(0.0, 1.0);
+        one(self.starts[0]).max(one(self.starts[1]))
+    }
+
+    fn share_gone(&self, sec: f32) -> f32 {
+        if self.never_rests { return sec / self.seconds; }
+        let ramp = SECONDS_TO_REACH_ITS_PACE;
+        let one = |start: f32| {
+            let (t, flat) = ((sec - start).clamp(0.0, self.lasts), self.lasts - ramp);
+            let gone = if t < ramp { 0.5 * t * t / ramp } else if t < flat { t - 0.5 * ramp } else { flat - 0.5 * (self.lasts - t) * (self.lasts - t) / ramp };
+            gone / flat
+        };
+        0.5 * (one(self.starts[0]) + one(self.starts[1]))
+    }
+}
+
+fn rest_that_leaves_time_to_turn(rest_it_would_like: f32, seconds: f32, seconds_to_turn_there_and_back: f32, shortest_rest: f32) -> f32 {
+    let left_over = seconds - 2.0 * SECONDS_TO_REACH_ITS_PACE - seconds_to_turn_there_and_back;
+    if left_over < shortest_rest { rest_it_would_like } else { rest_it_would_like.min(left_over) }
+}
+
+struct Creep { stride: f32, waves: f32 }
+
+impl Creep {
+    fn of(long: f32, waves: f32) -> Self {
+        let stretches = waves * (1.0 / SHARE_OF_A_CRAWLERS_STRIDE_IT_MOVES - 1.0);
+        Creep { stride: long * STRIDE_OF_A_CRAWLER_OVER_ITS_LENGTH.min(MOST_A_CRAWLER_STRETCHES / stretches), waves }
+    }
+
+    fn at(&self, walked: f32, along: f32) -> (f32, f32) {
+        let phase = (walked / self.stride - along * self.waves).rem_euclid(1.0);
+        let rests = 1.0 - SHARE_OF_A_CRAWLERS_STRIDE_IT_MOVES;
+        if phase < rests { return (self.stride * (phase - 0.5 * rests), 0.0); }
+        let moves = (phase - rests) / SHARE_OF_A_CRAWLERS_STRIDE_IT_MOVES;
+        (self.stride * (rests * (1.0 - moves) - 0.5 * rests), (moves * std::f32::consts::PI).sin().sq())
+    }
+}
+
 impl Life {
     pub fn roam(&mut self, g: &mut Ground, r: &Rates, seed: u64) {
-        if self.tick % 8 == 1 || self.lay.is_empty() { self.lay = Lay::of(g); }
+        if self.tick % 8 == 1 || self.lay.is_empty() { self.lay.update(g); }
         let urges = self.urges(g, seed);
         let (lay, tick) = (&self.lay, self.tick as u64);
         let stand: Vec<(usize, f32, f32, f32)> = self.bodies.iter().enumerate().filter(|(_, b)| b.alive && b.walk.is_some()).map(|(who, b)| { let h = &b.n[b.hub as usize]; (who, h.x, h.y, 0.5 * b.trunk_long()) }).collect();
@@ -218,9 +325,26 @@ impl Life {
             b.plan(g, &lay, &mut rng, seconds);
         }
     }
+
+    pub fn set_out_each_in_its_own_round(&mut self, g: &Ground, seed: u64, short_round: f32) -> f32 {
+        self.set_out(g, seed, short_round);
+        let long_round = 2.0 * short_round;
+        let lay = Lay::of(g);
+        let mut longest = short_round;
+        for b in self.bodies.iter_mut().filter(|b| b.alive && b.wants_a_longer_round()) {
+            let mut slower = b.clone();
+            slower.plan(g, &lay, &mut Rng::of_place(seed ^ 0x90A7, b.born), long_round);
+            if slower.walks_there_and_back_in_its_round() { *b = slower; longest = long_round; }
+        }
+        longest
+    }
 }
 
 impl Body {
+    fn wants_a_longer_round(&self) -> bool { !self.dormant() && self.walk.as_ref().is_some_and(|w| !w.swims && !w.limbs.is_empty()) && !self.walks_there_and_back_in_its_round() }
+
+    fn walks_there_and_back_in_its_round(&self) -> bool { self.walk.as_ref().is_some_and(|w| w.course.fits_its_round) }
+
     fn spacing(&self) -> f32 { 1.9 * self.s }
 
     pub fn girth_held(&self, long: f32, u: f32) -> f32 { long * (mix(0.200, 0.055, self.drawn_out()) + 0.075 * self.t.hoard) * (0.30 + 0.70 * (std::f32::consts::PI * (0.10 + 0.85 * u)).sin()) }
@@ -466,7 +590,7 @@ impl Body {
         let mut join = |a: u32, b: u32| { self.n[a as usize].link.push(b); self.n[b as usize].link.push(a); };
         for p in w.trunk.windows(2) { join(p[0], p[1]); }
         for l in &w.limbs {
-            let hip = w.trunk[((l.at * w.trunk.len() as f32) as usize).min(w.trunk.len() - 1)];
+            let hip = w.hip_of(l);
             for side in &l.parts {
                 join(hip, side[0]);
                 for p in side.windows(2) { join(p[0], p[1]); }
@@ -492,7 +616,7 @@ impl Body {
         self.take_pose(&pose);
         self.walk = Some(w);
         self.face_along();
-        self.point_up();
+        self.point_up(None);
     }
 
     fn take_pose(&mut self, pose: &[(f32, f32)]) {
@@ -516,7 +640,8 @@ impl Body {
 
     fn pose_on(&self, g: &Ground, w: &Walk, way: &[Spot], now: &Moment) -> Vec<(f32, f32)> {
         let mut pose: Vec<(f32, f32)> = self.n.iter().map(|n| (n.x, n.y)).collect();
-        let gap = self.spacing() / w.grain;
+        let still_growing = w.course.way.is_empty();
+        let gap = (1.0 - now.drawn_in) * self.spacing() / w.grain;
         let count = w.trunk.len();
         let first = w.limbs.iter().map(|l| l.at).fold(1.0, f32::min);
         let neck = if w.limbs.is_empty() { 0.0 } else { first * count as f32 };
@@ -541,18 +666,21 @@ impl Body {
             let high = ring + self.girth_of_trunk(w);
             let centre = [1.0f32, 0.85, 0.7, 0.5].iter().map(|k| (m.ground.0 + m.off.0 * high * k, m.ground.1 + m.off.1 * high * k)).find(|p| clear(*p)).unwrap_or((m.x, m.y));
             for (j, i) in w.trunk.iter().enumerate() {
-                let a = centre.0 / ring + TAU * j as f32 / count as f32;
+                let a = if still_growing { centre.0 } else { now.rolled } / ring + TAU * j as f32 / count as f32;
                 pose[*i as usize] = [1.0f32, 0.85, 0.7, 0.5, 0.3].iter().map(|k| (centre.0 + a.cos() * ring * k, centre.1 + a.sin() * ring * k)).find(|p| clear(*p)).unwrap_or(centre);
             }
             return pose;
         }
+        let crawls = w.limbs.is_empty() && !w.swims && !still_growing;
+        let creep = Creep::of(long, long / ripple.long);
         for (j, i) in w.trunk.iter().enumerate() {
-            let m = middle(j as f32);
+            let (lags, lifts) = if crawls { creep.at(now.walked, j as f32 / count as f32) } else { (0.0, 0.0) };
+            let m = middle(j as f32 + lags / self.spacing());
             let (r, back) = (self.n[*i as usize].r, j as f32 * self.spacing());
             let lift = if w.swims {
-                0.11 * long * (0.25 + 0.75 * j as f32 / count as f32) * (TAU * (now.walked - back) / (0.9 * long)).sin()
+                0.11 * long * (0.25 + 0.75 * j as f32 / count as f32) * (TAU * (if still_growing { now.walked } else { w.course.in_step(now.walked, 0.9 * long * SHARE_OF_THE_WAVE_THAT_IS_TRAVEL) / SHARE_OF_THE_WAVE_THAT_IS_TRAVEL } - back) / (0.9 * long)).sin()
             } else if w.limbs.is_empty() {
-                ripple.high * (0.5 + 0.5 * (TAU * (now.walked * WAVE_OUTRUNS_BODY - back) / ripple.long).sin()).sq()
+                ripple.high * if still_growing { (0.5 + 0.5 * (TAU * (now.walked * WAVE_OUTRUNS_BODY - back) / ripple.long).sin()).sq() } else { lifts }
             } else if (j as f32) < neck {
                 let front = 1.0 - j as f32 / neck;
                 let down = (m.x - m.ground.0).hypot(m.y - m.ground.1) - r;
@@ -569,12 +697,12 @@ impl Body {
             let Gait { high, limb, stride, cycle, wave } = self.gait(w, l);
             let outward = l.at - 0.5;
             for (far, parts) in l.parts.iter().enumerate() {
-                let phase = (now.walked / cycle + k as f32 * wave + 0.5 * far as f32).rem_euclid(1.0);
+                let phase = (w.course.in_step(now.walked, cycle) / cycle + k as f32 * wave + 0.5 * far as f32).rem_euclid(1.0);
                 let (reach, raise) = if phase < SHARE_OF_STEP_ON_GROUND { (0.5 - phase / SHARE_OF_STEP_ON_GROUND, 0.0) } else {
                     let u = (phase - SHARE_OF_STEP_ON_GROUND) / (1.0 - SHARE_OF_STEP_ON_GROUND);
                     (-0.5 + u * u * (3.0 - 2.0 * u), (u * std::f32::consts::PI).sin())
                 };
-                let fans = if w.manner == Manner::Arms { (0.5 - l.at) * 0.9 * limb } else { 0.0 };
+                let fans = self.fans(w, l, limb);
                 let under = between(way, now.head - hip_part as f32 * gap + (reach * stride + fans) / w.grain);
                 let mut foot = (under.ground.0 + under.off.0 * raise * 0.22 * high, under.ground.1 + under.off.1 * raise * 0.22 * high);
                 let (dx, dy) = (foot.0 - hip.0, foot.1 - hip.1);
@@ -582,7 +710,8 @@ impl Body {
                 if far_off > 0.99 * limb { let q = 0.99 * limb / far_off; foot = (hip.0 + dx * q, hip.1 + dy * q); }
                 let far_off = far_off.min(0.99 * limb);
                 let bow = (0.25 * (limb.sq() - far_off.sq())).sqrt();
-                let lean = (if outward <= 0.0 { w.side } else { -w.side }) * (if self.t.form.lift > 0.5 { 1.0 } else { -1.0 });
+                let side = if still_growing { w.side } else { w.course.side_at(now.head - hip_part as f32 * gap) };
+                let lean = (if outward <= 0.0 { side } else { -side }) * (if self.t.form.lift > 0.5 { 1.0 } else { -1.0 });
                 let across = { let (ux, uy) = ((foot.0 - hip.0) / far_off, (foot.1 - hip.1) / far_off); (-uy * lean, ux * lean) };
                 let share = 0.5 - 0.12 * self.t.form.spread;
                 let up = 0.35 * bow * self.t.form.spread;
@@ -597,6 +726,13 @@ impl Body {
         }
         pose
     }
+
+    fn reaches_behind_its_head(&self, w: &Walk) -> f32 {
+        let long = w.trunk.len() as f32 * self.spacing();
+        w.limbs.iter().map(|l| { let gait = self.gait(w, l); l.at * long + 0.5 * gait.stride - self.fans(w, l, gait.limb).min(0.0) }).fold(0.0, f32::max)
+    }
+
+    fn fans(&self, w: &Walk, l: &Limb, limb: f32) -> f32 { if w.manner == Manner::Arms { (0.5 - l.at) * 0.9 * limb } else { 0.0 } }
 
     fn gait(&self, w: &Walk, l: &Limb) -> Gait {
         let high = self.ride(w);
@@ -615,18 +751,22 @@ impl Body {
             }
         }
         if w.manner == Manner::Ripples {
-            let ripple = self.ripple(w);
+            let long = w.trunk.len() as f32 * self.spacing();
+            let creep = Creep::of(long, long / self.ripple(w).long);
             for k in 0..BELLY_PARTS_HEARD {
                 let j = (2 * k + 1) * w.trunk.len() / (2 * BELLY_PARTS_HEARD);
-                lands.push((w.trunk[j], ripple.long / WAVE_OUTRUNS_BODY, 0.25 - j as f32 * self.spacing() / ripple.long, 1.0 / BELLY_PARTS_HEARD as f32));
+                lands.push((w.trunk[j], creep.stride, -(j as f32 / w.trunk.len() as f32) * creep.waves, 1.0 / BELLY_PARTS_HEARD as f32));
             }
         }
         let mut touches = vec![];
-        for (frame, two) in w.course.moments.windows(2).enumerate().take_while(|(frame, _)| ((frame + 1) as f32) < seconds * FRAMES_PER_SECOND) {
-            let went = two[1].walked - two[0].walked;
-            if went <= 0.0 || two[0].way != two[1].way { continue; }
+        let round = w.course.frames_in_a_round();
+        if round == 0 { return touches; }
+        for frame in (0..).take_while(|frame| ((frame + 1) as f32) < seconds * FRAMES_PER_SECOND) {
+            let two = &w.course.moments[frame % round..][..2];
+            let went = (two[1].walked - two[0].walked).abs();
+            if went <= 0.0 { continue; }
             let sec = (frame + 1) as f32 / FRAMES_PER_SECOND;
-            let mut landed: Vec<(u32, f32)> = lands.iter().filter(|(_, cycle, shift, _)| (two[1].walked / cycle + shift).floor() > (two[0].walked / cycle + shift).floor()).map(|l| (l.0, l.3)).collect();
+            let mut landed: Vec<(u32, f32)> = lands.iter().filter(|(_, cycle, shift, _)| (w.course.in_step(two[1].walked, *cycle) / cycle + shift).floor() != (w.course.in_step(two[0].walked, *cycle) / cycle + shift).floor()).map(|l| (l.0, l.3)).collect();
             if w.manner == Manner::Rolls {
                 let lowest = |sec: f32| { let b = self.stride_at(g, sec + 0.5 / FRAMES_PER_SECOND); w.trunk.iter().copied().max_by(|a, z| b.n[*a as usize].y.total_cmp(&b.n[*z as usize].y)).unwrap_or(0) };
                 let now = lowest(sec);
@@ -654,85 +794,122 @@ impl Body {
         let long = w.trunk.len() as f32 * self.spacing();
         let amble = if w.swims { 0.55 * (long * metres).sqrt() / metres } else if limb > 0.0 { 0.42 * (9.8 * limb * metres).sqrt() / metres } else { 0.10 * long };
         let high = if w.swims { 2.0 * self.s.max(0.6) } else { self.ride(&w) };
-        let mut way = w.trail.clone();
-        let mut now = Moment { head: way.len() as f32 - 1.0, walked: w.walked, dip: 1.0, ..Default::default() };
-        let (mut going, mut wait, mut speed, mut veer) = (!self.dormant() && (w.swims || rng.unit() < 0.6), rng.range(0.5, 3.0), 0.0f32, 0.0);
-        let (mut turned_at, mut hemmed_in) = (now.walked - 2.0 * long, false);
-        let mut course = Course { starts: vec![way.len() as f32 - 1.0], ..Default::default() };
         let grip = self.grip(w.manner);
-        for _ in 0..(seconds * FRAMES_PER_SECOND) as usize + 2 {
-            course.moments.push(now);
-            if now.turned > 0.0 {
-                now.turned += 1.0 / (TURN_SECONDS * FRAMES_PER_SECOND);
-                if now.turned >= 1.0 {
-                    course.ways.push(way.clone());
-                    w.trail = way;
-                    w.trail.truncate(now.head as usize + 2);
-                    w.turn_round(self.spacing());
-                    way = w.trail.clone();
-                    course.starts.push(way.len() as f32 - 1.0);
-                    now = Moment { way: now.way + 1, head: way.len() as f32 - 1.0, walked: now.walked, dip: 0.0, turned: 0.0 };
-                    speed = 0.0;
-                }
-                continue;
-            }
-            wait -= 1.0 / FRAMES_PER_SECOND;
-            if hemmed_in || self.dormant() { going = false; } else if wait < 0.0 { going = w.swims || !going; wait = if going { rng.range(1.5, 6.0) } else { rng.range(0.8, 3.5) }; veer = 0.05 * rng.range(-1.0, 1.0) / self.s.sqrt(); }
-            speed += (if going { amble } else { 0.0 } - speed) * 0.12;
-            now.dip += (if going { 0.0 } else { 1.0 } - now.dip) * 0.10;
-            let step = speed / FRAMES_PER_SECOND;
-            while way.len() as f32 - 1.0 < now.head + step / w.grain + 0.8 * limb / w.grain {
-                let last = way[way.len() - 1];
-                let next = if w.swims { let mut aim = w.aim; let n = lay.afloat(g, &last, &mut aim, w.grain, high, veer); w.aim = aim; n } else { lay.along(g, &last, w.side, w.grain, high, grip) };
-                let Some(next) = next else { break };
-                way.push(next);
-            }
-            let to = (now.head + step / w.grain).min(way.len() as f32 - 1.0);
-            now.walked += (to - now.head) * w.grain;
-            if going && to - now.head < 0.5 * step / w.grain && speed > 0.3 * amble {
-                if now.walked - turned_at > long { now.turned = 1e-3; turned_at = now.walked; } else { hemmed_in = true; }
-            }
-            now.head = to;
+        let mut way = w.trail.clone();
+        let start = way.len() - 1;
+        let turns = w.swims || !w.limbs.is_empty();
+        let sets_out = !self.dormant();
+        let rest_it_would_like = if w.swims { 0.0 } else { rng.range(0.10, 0.45) * seconds };
+        let lies = ((self.reaches_behind_its_head(&w).max(long) / w.grain).ceil() as usize + 1).min(start);
+        let least_out = (LEAST_WAY_OUT_OVER_ITS_LENGTH * lies as f32).ceil();
+        let cycle = w.limbs.get(w.limbs.len() / 2).map_or(w.grain, |l| self.gait(&w, l).cycle);
+        let seconds_of_one_step = cycle / amble.max(1e-3);
+        let seconds_to_turn_there_and_back = 2.0 * (least_out + lies as f32) * w.grain / amble.max(1e-3);
+        let rests = if turns && !w.swims { rest_that_leaves_time_to_turn(rest_it_would_like, seconds, seconds_to_turn_there_and_back, seconds_of_one_step) } else { rest_it_would_like };
+        let farthest = amble * (seconds - rests - if w.swims { 0.0 } else { 2.0 * SECONDS_TO_REACH_ITS_PACE }).max(0.0);
+        let whole_steps = (farthest / cycle).floor() * cycle / w.grain;
+        let could_hurry_that_far = MOST_IT_HURRIES_TO_BE_HOME_IN_TIME * farthest / w.grain > 2.0 * (least_out + lies as f32);
+        let out = if !sets_out { 0 } else if turns { (0.5 * whole_steps - lies as f32).max(if could_hurry_that_far { least_out } else { 0.0 }) as usize } else { (0.5 * farthest / w.grain) as usize };
+        let ahead = (LIMBS_REACH_AHEAD * limb / w.grain).ceil() as usize + 1;
+        let veer = 0.05 * rng.range(-1.0, 1.0) / self.s.sqrt();
+        while way.len() < start + 1 + out + ahead {
+            let last = way[way.len() - 1];
+            let next = if w.swims { let mut aim = w.aim; let n = lay.afloat(g, &last, &mut aim, w.grain, high, veer); w.aim = aim; n } else { lay.along(g, &last, w.side, w.grain, high, grip) };
+            let Some(next) = next else { break };
+            way.push(next);
         }
-        course.ways.push(way);
+        let out = out.min(way.len() - 1 - start);
+        let out = if turns && (out as f32) < least_out { 0 } else { out };
+        let wanted = (0.5 * farthest / w.grain) as usize;
+        let back_from = |last: &Spot| lay.along(g, last, -w.side, w.grain, high, grip);
+        let missing = if sets_out && !turns && out < wanted { (wanted + lies).saturating_sub(start) } else { 0 };
+        let behind: Vec<Spot> = std::iter::successors(back_from(&way[0]), back_from).take(missing).collect();
+        let mut start = start + behind.len();
+        way.splice(0..0, behind.into_iter().rev());
+        let room_behind = (0.5 * farthest / w.grain).min(start.saturating_sub(if w.manner == Manner::Rolls { 0 } else { lies }) as f32) as usize;
+        let backs_off = sets_out && !turns && out < room_behind;
+        let out = if backs_off { room_behind } else { out };
+        let draws_itself_in = w.manner == Manner::Ripples && sets_out && (out as f32) * w.grain < LEAST_WAY_OUT_OVER_ITS_LENGTH * long;
+        let out = if draws_itself_in { 0 } else { out };
+        let mut course = Course { sets_out: w.side, turns_over_within: TURNS_OVER_WITHIN_ITS_LENGTH * long / w.grain, set_out_at: w.walked, ..Default::default() };
+        if turns && out > 0 {
+            way.truncate(start + out + 1);
+            let last_lap: Vec<Spot> = way[start - lies + 1..].iter().rev().copied().collect();
+            way.splice(0..start - lies, last_lap);
+            let (turns_at, tail) = (2 * (out + lies), out + lies);
+            start = tail + lies;
+            way.extend((tail..turns_at).rev().map(|k| way[k]).collect::<Vec<_>>());
+            let on: Vec<Spot> = way[tail + 1..].to_vec();
+            course.folds = vec![turns_at as f32, (2 * turns_at - tail) as f32 - course.turns_over_within];
+            way.extend(on);
+            course.goes_round = 2.0 * (out + lies) as f32 * w.grain;
+        }
+        let holds_its_place = w.swims && sets_out && out == 0;
+        if holds_its_place { course.goes_round = amble * seconds; }
+        let drift = |sec: f32| (DRIFT_OF_ONE_THAT_HOLDS_ITS_PLACE_OVER_ITS_LENGTH * long / w.grain).min(0.5 * (start - lies) as f32) * ((TAU * sec / seconds).cos() - 1.0);
+        let stretches_in_a_round = (STRETCHES_PER_SECOND * seconds).round().max(1.0);
+        let drawn_in = |sec: f32| 0.5 * SHARE_DRAWN_IN_WHERE_THERE_IS_NO_ROOM * (1.0 - (TAU * stretches_in_a_round * sec / seconds).cos());
+        let goes = if turns { course.goes_round } else { 2.0 * out as f32 * w.grain };
+        course.fits_its_round = goes > 0.0 && seconds - 2.0 * SECONDS_TO_REACH_ITS_PACE - goes / amble.max(1e-3) >= 0.999 * seconds_of_one_step;
+        let bouts = Bouts::of(goes / amble.max(1e-3), seconds, w.swims, rng.unit());
+        let mut now = Moment { head: start as f32, walked: w.walked, dip: 1.0, ..Default::default() };
+        let round = (seconds * FRAMES_PER_SECOND) as usize;
+        let rolls: Vec<f32> = std::iter::once(0.0).chain(way.windows(2).map(|s| w.grain * (s[1].x - s[0].x).signum())).scan(0.0, |so_far, step| { *so_far += step; Some(*so_far) }).collect();
+        let rolled_at = |place: f32| { let k = (place.max(0.0) as usize).min(rolls.len() - 1); mix(rolls[k], rolls[(k + 1).min(rolls.len() - 1)], place.max(0.0) - k as f32) };
+        for frames in [round, round + FRAMES_PLANNED_PAST_THE_ROUND] {
+            course.moments.clear();
+            for frame in 0..frames {
+                let sec = (frame as f32 / FRAMES_PER_SECOND).min(seconds);
+                let gone = if goes > 0.0 { goes * bouts.share_gone(sec) } else { 0.0 };
+                let gone = if turns { gone } else { (0.5 * goes - (gone - 0.5 * goes).abs()) * if backs_off { -1.0 } else { 1.0 } };
+                now.drawn_in = if draws_itself_in { drawn_in(sec) } else { 0.0 };
+                let gone = gone - now.drawn_in * long;
+                let head = start as f32 + if holds_its_place { drift(sec) } else { gone / w.grain };
+                (now.head, now.walked, now.rolled) = (head, w.walked + gone, rolled_at(head) - rolled_at(start as f32));
+                now.dip += (1.0 - bouts.pace(sec) - now.dip) * 0.10;
+                course.moments.push(now);
+            }
+        }
+        w.side = course.sets_out;
+        course.way = way;
         w.course = course;
         self.walk = Some(w);
+    }
+
+    pub fn strides_apart(&self, g: &Ground, sec: f32, frames: usize) -> (Body, Body, f32) {
+        let round = self.walk.as_ref().map_or(0, |w| w.course.frames_in_a_round());
+        let now = frame_at(sec);
+        let before = if now >= frames { now - frames } else { (now + round).saturating_sub(frames) };
+        (self.stride_at(g, before as f32 / FRAMES_PER_SECOND), self.stride_at(g, now as f32 / FRAMES_PER_SECOND), frames as f32 / FRAMES_PER_SECOND)
     }
 
     pub fn stride_at(&self, g: &Ground, sec: f32) -> Body {
         let mut b = self.clone();
         let Some(w) = &self.walk else { return b };
-        let Some(now) = w.course.moments.get(((sec * FRAMES_PER_SECOND) as usize).min(w.course.moments.len().max(1) - 1)) else { b.face_along(); return b };
-        let side = if (w.course.ways.len() - 1 - now.way) % 2 == 1 { -w.side } else { w.side };
-        b.stand(g, &w.course.ways[now.way], now, side);
-        if now.turned > 0.0 && now.way + 1 < w.course.ways.len() {
-            let mut turned = self.clone();
-            turned.stand(g, &w.course.ways[now.way + 1], &Moment { head: w.course.starts[now.way + 1], dip: 0.0, ..*now }, -side);
-            b.swing_toward(g, &turned, now.turned * now.turned * (3.0 - 2.0 * now.turned));
-        }
+        let Some(now) = w.course.moment_at(frame_at(sec)) else { b.face_along(); return b };
+        b.stand(g, now);
         b
     }
 
-    fn stand(&mut self, g: &Ground, way: &[Spot], now: &Moment, side: f32) {
+    pub fn parts_turned_over_since(&self, grown: &Body) -> Vec<usize> {
+        let Some(w) = &self.walk else { return vec![] };
+        let back_is_left_of_the_way_to_the_tail = |b: &Body, j: usize| { let (x, y) = b.tailward(w, j); let up = b.n[w.trunk[j] as usize].up; x * up.1 - y * up.0 > 0.0 };
+        let trunk: Vec<u32> = (0..w.trunk.len()).filter(|j| back_is_left_of_the_way_to_the_tail(self, *j) != back_is_left_of_the_way_to_the_tail(grown, *j)).map(|j| w.trunk[j]).collect();
+        let limbs = w.limbs.iter().filter(|l| trunk.contains(&w.hip_of(l))).flat_map(|l| l.parts.iter().flatten());
+        trunk.iter().chain(limbs).map(|i| *i as usize).collect()
+    }
+
+    fn stand(&mut self, g: &Ground, now: &Moment) {
         let Some(mut w) = self.walk.take() else { return };
-        (w.side, w.walked) = (side, now.walked);
-        let pose = self.pose_on(g, &w, way, now);
+        let half_a_body = 0.5 * w.trunk.len() as f32 * self.spacing() / w.grain;
+        (w.side, w.walked) = (w.course.side_at(now.head - half_a_body).signum(), w.course.in_step(now.walked, STEPS_OF_ALL_THAT_SWAYS_AS_IT_WALKS * self.s));
+        let pose = self.pose_on(g, &w, &w.course.way, now);
+        let gap = (1.0 - now.drawn_in) * self.spacing() / w.grain;
+        let off_the_ground: Vec<(f32, f32)> = (0..w.trunk.len()).map(|j| between(&w.course.way, now.head - j as f32 * gap).off).collect();
         self.walk = Some(w);
         self.take_pose(&pose);
         self.face_along();
-        self.point_up();
-    }
-
-    fn swing_toward(&mut self, g: &Ground, turned: &Body, share: f32) {
-        for (n, to) in self.n.iter_mut().zip(&turned.n).filter(|(n, _)| n.alive) {
-            let on_the_way = (mix(n.x, to.x, share), mix(n.y, to.y, share));
-            if clear(g, on_the_way) { (n.x, n.y) = on_the_way; } else if share >= 0.5 { (n.x, n.y) = (to.x, to.y); }
-            let up = (mix(n.up.0, to.up.0, share), mix(n.up.1, to.up.1, share));
-            let long = up.0.hypot(up.1);
-            if long > 1e-3 { n.up = (up.0 / long, up.1 / long); }
-        }
-        if share >= 0.5 { if let (Some(w), Some(to)) = (&mut self.walk, &turned.walk) { w.side = to.side; } }
-        self.face_along();
+        self.point_up(Some(&off_the_ground));
     }
 }
 
@@ -740,10 +917,15 @@ impl Walk {
     pub fn side(&self) -> f32 { self.side }
 
     #[cfg(test)]
-    pub fn turning(&self, frame: usize) -> bool { self.course.moments[frame..frame + 2].iter().any(|m| m.turned > 0.0) }
+    pub fn crawls(&self) -> bool { self.manner == Manner::Ripples }
+
+    fn hip_of(&self, l: &Limb) -> u32 { self.trunk[((l.at * self.trunk.len() as f32) as usize).min(self.trunk.len() - 1)] }
 
     #[cfg(test)]
-    pub fn turns(&self) -> usize { self.course.ways.len() - 1 }
+    pub fn turning(&self, frame: usize) -> bool { self.course.moments[frame..frame + 2].iter().any(|m| self.course.folds.iter().any(|f| m.head > *f && m.head < f + self.course.turns_over_within / TURNS_OVER_WITHIN_ITS_LENGTH)) }
+
+    #[cfg(test)]
+    pub fn turns(&self) -> usize { self.course.folds.len() }
 
     fn turn_round(&mut self, gap: f32) {
         let lies = ((self.trunk.len() as f32 * gap / self.grain).ceil() as usize + 1).min(self.trail.len());
@@ -754,5 +936,25 @@ impl Walk {
         self.turned_at = self.walked;
         self.aim += std::f32::consts::PI;
         if self.swims { for s in &mut self.trail { if s.off.1 > 0.0 { s.off = (-s.off.0, -s.off.1); } } }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_body_with_time_to_spare_rests_as_long_as_it_would_like() {
+        assert_eq!(rest_that_leaves_time_to_turn(3.0, 8.0, 2.0, 1.0), 3.0);
+    }
+
+    #[test]
+    fn a_long_body_gives_up_only_the_rest_its_turn_needs() {
+        assert!((rest_that_leaves_time_to_turn(3.0, 8.0, 5.0, 1.0) - 2.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_body_left_with_less_rest_than_one_of_its_steps_keeps_the_rest_it_has_today() {
+        assert_eq!(rest_that_leaves_time_to_turn(3.0, 8.0, 6.5, 1.0), 3.0);
     }
 }

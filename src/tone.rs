@@ -53,13 +53,35 @@ pub fn shaped(out: &mut [f32], seed: u64, part: Part, q: f32, mut ctl: impl FnMu
     };
     let mut now = set(ctl(0.0));
     let n = out.len();
+    let is_low = part == Part::Low;
+    let inv_step = 1.0 / SAMPLES_PER_LOOK as f32;
     for at in (0..n).step_by(SAMPLES_PER_LOOK) {
         let next = set(ctl((at + SAMPLES_PER_LOOK) as f32 / SR));
         if now.0 < 1e-7 && next.0 < 1e-7 { now = next; f = Filter::default(); continue; }
-        for (i, o) in out[at..(at + SAMPLES_PER_LOOK).min(n)].iter_mut().enumerate() {
-            let t = i as f32 / SAMPLES_PER_LOOK as f32;
-            let (low, mid) = f.run(rng.unit() * 2.0 - 1.0, now.1 + (next.1 - now.1) * t, k);
-            *o += (if part == Part::Low { low } else { mid }) * (now.0 + (next.0 - now.0) * t);
+        let dg = (next.1 - now.1) * inv_step;
+        let dl = (next.0 - now.0) * inv_step;
+        let (mut g, mut lvl) = (now.1, now.0);
+        if dg == 0.0 {
+            let a1 = 1.0 / (1.0 + g * (g + k));
+            let ga1 = g * a1;
+            let g2a1 = g * ga1;
+            for o in &mut out[at..(at + SAMPLES_PER_LOOK).min(n)] {
+                let x = rng.unit() * 2.0 - 1.0;
+                let v3 = x - f.b;
+                let v1 = a1 * f.a + ga1 * v3;
+                let v2 = f.b + ga1 * f.a + g2a1 * v3;
+                f.a = 2.0 * v1 - f.a;
+                f.b = 2.0 * v2 - f.b;
+                *o += (if is_low { v2 } else { v1 * k }) * lvl;
+                lvl += dl;
+            }
+        } else {
+            for o in &mut out[at..(at + SAMPLES_PER_LOOK).min(n)] {
+                let (low, mid) = f.run(rng.unit() * 2.0 - 1.0, g, k);
+                *o += (if is_low { low } else { mid }) * lvl;
+                g += dg;
+                lvl += dl;
+            }
         }
         now = next;
     }
@@ -122,7 +144,7 @@ pub fn thin(x: &mut [f32], hz: f32) {
     for v in x { a += (*v - a) * c; *v -= a; }
 }
 
-fn turn(re: &mut [f64], im: &mut [f64], back: bool) {
+fn turn_with_table(re: &mut [f64], im: &mut [f64], table: &[(f64, f64)], back: bool) {
     let n = re.len();
     let mut j = 0;
     for i in 1..n {
@@ -132,28 +154,215 @@ fn turn(re: &mut [f64], im: &mut [f64], back: bool) {
         if i < j { re.swap(i, j); im.swap(i, j); }
     }
     let sign = if back { 1.0 } else { -1.0 };
-    let table: Vec<(f64, f64)> = (0..n / 2).map(|k| { let a = sign * std::f64::consts::TAU * k as f64 / n as f64; (a.cos(), a.sin()) }).collect();
     let mut len = 2;
     while len <= n {
-        for i in (0..n).step_by(len) { for k in 0..len / 2 {
-            let (c, s) = table[k * (n / len)];
-            let (a, b) = (i + k, i + k + len / 2);
-            let (x, y) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c);
-            (re[b], im[b]) = (re[a] - x, im[a] - y);
-            re[a] += x;
-            im[a] += y;
-        } }
+        let half = len / 2;
+        let stride = n / len;
+        for i in (0..n).step_by(len) {
+            for k in 0..half {
+                let (c, s0) = table[k * stride];
+                let s = s0 * sign;
+                let (a, b) = (i + k, i + k + half);
+                let (rb, ib) = (re[b], im[b]);
+                let (x, y) = (rb * c - ib * s, rb * s + ib * c);
+                re[b] = re[a] - x;
+                im[b] = im[a] - y;
+                re[a] += x;
+                im[a] += y;
+            }
+        }
         len *= 2;
+    }
+}
+
+fn twiddle_table(n: usize) -> Vec<(f64, f64)> {
+    (0..n / 2).map(|k| {
+        let a = std::f64::consts::TAU * k as f64 / n as f64;
+        (a.cos(), a.sin())
+    }).collect()
+}
+
+fn fft_f32(re: &mut [f32], im: &mut [f32], bitrev: &[usize], twiddles: &[(f32, f32)], back: bool) {
+    let n = re.len();
+    for i in 0..n {
+        let j = bitrev[i];
+        if i < j { re.swap(i, j); im.swap(i, j); }
+    }
+    // Stage len = 2: twiddle is (1, 0).
+    for i in (0..n).step_by(2) {
+        let (ra, ia, rb, ib) = (re[i], im[i], re[i + 1], im[i + 1]);
+        re[i] = ra + rb;
+        im[i] = ia + ib;
+        re[i + 1] = ra - rb;
+        im[i + 1] = ia - ib;
+    }
+    // Stage len = 4: twiddles are (1, 0) and (0, sign).
+    let sign = if back { 1.0f32 } else { -1.0f32 };
+    if n >= 4 {
+        for i in (0..n).step_by(4) {
+            let (r0, i0, r2, i2) = (re[i], im[i], re[i + 2], im[i + 2]);
+            re[i] = r0 + r2;
+            im[i] = i0 + i2;
+            re[i + 2] = r0 - r2;
+            im[i + 2] = i0 - i2;
+            let (r1, i1, r3, i3) = (re[i + 1], im[i + 1], re[i + 3], im[i + 3]);
+            let (x, y) = (-i3 * sign, r3 * sign);
+            re[i + 1] = r1 + x;
+            im[i + 1] = i1 + y;
+            re[i + 3] = r1 - x;
+            im[i + 3] = i1 - y;
+        }
+    }
+    let mut len = 8;
+    let mut tw_off = 0usize;
+    while len <= n {
+        let half = len / 2;
+        let tw = &twiddles[tw_off..tw_off + half];
+        tw_off += half;
+        for i in (0..n).step_by(len) {
+            for k in 0..half {
+                let (c, s0) = tw[k];
+                let s = s0 * sign;
+                let (a, b) = (i + k, i + k + half);
+                let (rb, ib) = (re[b], im[b]);
+                let (x, y) = (rb * c - ib * s, rb * s + ib * c);
+                re[b] = re[a] - x;
+                im[b] = im[a] - y;
+                re[a] += x;
+                im[a] += y;
+            }
+        }
+        len *= 2;
+    }
+}
+
+fn bitrev_table(n: usize) -> Vec<usize> {
+    let mut out = vec![0usize; n];
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 { j ^= bit; bit >>= 1; }
+        j |= bit;
+        out[i] = j;
+    }
+    out
+}
+
+fn stage_twiddles_f32(n: usize) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    let mut len = 8;
+    while len <= n {
+        let half = len / 2;
+        for k in 0..half {
+            let a = std::f64::consts::TAU * k as f64 / len as f64;
+            out.push((a.cos() as f32, a.sin() as f32));
+        }
+        len *= 2;
+    }
+    out
+}
+
+pub struct StereoReverb {
+    block: usize,
+    fft_n: usize,
+    bitrev: Vec<usize>,
+    twiddles: Vec<(f32, f32)>,
+    parts: Vec<(Vec<f32>, Vec<f32>)>,
+}
+
+impl StereoReverb {
+    pub fn new(clap: &[Vec<f32>; 2], signal_len: usize) -> Option<Self> {
+        let h_len = clap[0].len().max(clap[1].len());
+        if h_len == 0 || signal_len == 0 { return None; }
+        let block = h_len.next_power_of_two().clamp(1024, 32768);
+        let fft_n = block * 2;
+        let bitrev = bitrev_table(fft_n);
+        let twiddles = stage_twiddles_f32(fft_n);
+        let num_parts = h_len.div_ceil(block);
+        let mut parts = Vec::with_capacity(num_parts);
+        for p in 0..num_parts {
+            let start = p * block;
+            let mut hr = vec![0.0f32; fft_n];
+            let mut hi = vec![0.0f32; fft_n];
+            if start < clap[0].len() {
+                let end = (start + block).min(clap[0].len());
+                hr[..end - start].copy_from_slice(&clap[0][start..end]);
+            }
+            if start < clap[1].len() {
+                let end = (start + block).min(clap[1].len());
+                hi[..end - start].copy_from_slice(&clap[1][start..end]);
+            }
+            fft_f32(&mut hr, &mut hi, &bitrev, &twiddles, false);
+            parts.push((hr, hi));
+        }
+        Some(StereoReverb { block, fft_n, bitrev, twiddles, parts })
+    }
+
+    pub fn convolve(&self, x: &[f32]) -> [Vec<f32>; 2] {
+        if x.iter().all(|v| *v == 0.0) { return [vec![0.0; x.len()], vec![0.0; x.len()]]; }
+        let (block, fft_n) = (self.block, self.fft_n);
+        let m_blocks = x.len().div_ceil(block);
+        let mut x_fd: Vec<Option<(Vec<f32>, Vec<f32>)>> = Vec::with_capacity(m_blocks);
+        for m in 0..m_blocks {
+            let start = m * block;
+            let end = (start + block).min(x.len());
+            let chunk = &x[start..end];
+            if chunk.iter().all(|v| *v == 0.0) {
+                x_fd.push(None);
+            } else {
+                let mut re = vec![0.0f32; fft_n];
+                let mut im = vec![0.0f32; fft_n];
+                re[..chunk.len()].copy_from_slice(chunk);
+                fft_f32(&mut re, &mut im, &self.bitrev, &self.twiddles, false);
+                x_fd.push(Some((re, im)));
+            }
+        }
+        let mut out_l = vec![0.0f32; x.len()];
+        let mut out_r = vec![0.0f32; x.len()];
+        let mut acc_r = vec![0.0f32; fft_n];
+        let mut acc_i = vec![0.0f32; fft_n];
+        let inv = 1.0f32 / fft_n as f32;
+        for m in 0..m_blocks {
+            let p_max = self.parts.len().min(m + 1);
+            let mut any = false;
+            for p in 0..p_max {
+                if let Some((xr, xi)) = &x_fd[m - p] {
+                    let (hr, hi) = &self.parts[p];
+                    if !any {
+                        for k in 0..fft_n {
+                            acc_r[k] = xr[k] * hr[k] - xi[k] * hi[k];
+                            acc_i[k] = xr[k] * hi[k] + xi[k] * hr[k];
+                        }
+                        any = true;
+                    } else {
+                        for k in 0..fft_n {
+                            acc_r[k] += xr[k] * hr[k] - xi[k] * hi[k];
+                            acc_i[k] += xr[k] * hi[k] + xi[k] * hr[k];
+                        }
+                    }
+                }
+            }
+            if !any { continue; }
+            fft_f32(&mut acc_r, &mut acc_i, &self.bitrev, &self.twiddles, true);
+            let base = m * block;
+            let take = fft_n.min(x.len() - base);
+            for i in 0..take {
+                out_l[base + i] += acc_r[i] * inv;
+                out_r[base + i] += acc_i[i] * inv;
+            }
+        }
+        [out_l, out_r]
     }
 }
 
 pub fn answer(x: &[f32], h: &[f32]) -> Vec<f32> {
     if x.iter().all(|v| *v == 0.0) || h.is_empty() { return vec![0.0; x.len()]; }
     let n = (x.len() + h.len()).next_power_of_two();
+    let table = twiddle_table(n);
     let (mut re, mut im) = (vec![0.0f64; n], vec![0.0f64; n]);
     for (a, v) in re.iter_mut().zip(x) { *a = *v as f64; }
     for (a, v) in im.iter_mut().zip(h) { *a = *v as f64; }
-    turn(&mut re, &mut im, false);
+    turn_with_table(&mut re, &mut im, &table, false);
     let (mut pr, mut pi) = (vec![0.0f64; n], vec![0.0f64; n]);
     for k in 0..n {
         let j = (n - k) & (n - 1);
@@ -162,7 +371,7 @@ pub fn answer(x: &[f32], h: &[f32]) -> Vec<f32> {
         pr[k] = si * 0.25;
         pi[k] = -sr * 0.25;
     }
-    turn(&mut pr, &mut pi, true);
+    turn_with_table(&mut pr, &mut pi, &table, true);
     pr[..x.len()].iter().map(|v| (*v / n as f64) as f32).collect()
 }
 

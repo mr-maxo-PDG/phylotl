@@ -1,4 +1,4 @@
-<img src="docs/media/icon.png" alt="Phylotl icon: a golden root splitting around a glowing crystal and joining again" width="160">
+<img src="docs/media/icon.png" alt="Phylotl icon: crimson leaves on a giant tree, cut from world 405" width="160">
 
 # Phylotl
 
@@ -10,13 +10,13 @@ Give it a seed. It lays down rock, opens caves, grows plants, networks and anima
 
 ![A moving picture of a living world: light runs through violet and yellow networks under dark bristling trees, against far mountains](docs/media/living_5.webp)
 
-![A cutaway world: a wide cavern of yellow and grey crystals, with roots hanging in from above and thin networks running through the rock](docs/media/world_473.webp)
+![A cutaway world: a wide cavern of gold and grey crystals, with roots hanging in from above and pink networks running through the rock](docs/media/world_473.webp)
 
-| `--seed 811` | `--seed 405` |
+| `--seed 405` | `--seed 405 --look glass` |
 |---|---|
-| ![A giant tree with roots deep in folded green rock](docs/media/world_811.webp) | ![Dark giant trees with crimson leaves, rooted in layered rock](docs/media/world_405.webp) |
+| ![Dark giant trees with crimson leaves, rooted in layered rock](docs/media/world_405.webp) | ![The same world as stained glass: green trees and pink leaves in front of a glass sun](docs/media/glass_405.webp) |
 
-All of these were grown with `--ticks 150`. The moving one is `--seed 5` and the wide one is `--seed 473`.
+All of these were grown with `--ticks 150`. The moving one is `--seed 5` and the wide one is `--seed 473`. The icon is a piece of world 405.
 
 It has no dependencies and runs on the CPU. There is also a command line program for making pictures, clips and sound without writing code.
 
@@ -54,6 +54,7 @@ fn main() -> std::io::Result<()> {
 | `World` | the land and the life on it: `ground`, `life`, `rates`. `step()` lives one tick |
 | `Moment` | when to look: season, time of day, weather |
 | `Scene` | the world caught at that moment, with its wind and flyers. It is a copy, so looking never changes the world |
+| `Look` | another way to draw the same world: `scene.picture_in(Look::Glass, 0.0)` is stained glass |
 | `Picture` | plain RGB pixels, `wide` and `high`, or `png()` |
 
 [`examples/grow.rs`](examples/grow.rs) steps a world and draws it 60 times: `cargo run --release --example grow -- 5`.
@@ -76,14 +77,14 @@ This writes `out/s405.png` and prints what the world is made of and what lives i
 | `--ticks T` | how long life grows (1000 if left out) |
 | `--out DIR` | where files go |
 | `--land wet=0.9,pull=0.2,star=0.7` | set rain, gravity and the star's colour, each 0 to 1 |
+| `--look glass` | draw in stained glass |
 | `--season 0..1 --time 0..1` | time of year, and time of day counted from noon |
 | `--weather clear\|cloud\|rain\|snow\|moon` | look for a nearby day with this weather |
 | `--rates` | list every rate the world runs at |
 | `--set rate=value` | change one rate |
-| `--shapes` | also draw the animals as outlines, and a sheet of growth habits |
 | `--grey` | draw only the shape of the land (fast) |
-| `--frames N` | also write N frames of a looping clip |
-| `--sound SECONDS` | also write the sound of the world (experimental) |
+| `--frames N` | also write N frames of a looping clip, or twice as many in a world whose slowest walker needs a longer loop |
+| `--sound SECONDS` | also write the sound of the world, twice as long in the same case (experimental) |
 
 ## How it works
 
@@ -101,8 +102,10 @@ What a world is made of follows the same idea. Rock is mixed from nine stuffs, a
 | [Land, caverns, dens and giant trees](docs/land.md) | `history.rs`, `den.rs`, `root.rs`, `warren.rs` |
 | [Crystals](docs/crystal.md) | `lattice.rs` |
 | [Networks under the land](docs/networks.md) | `net.rs`, `growth.rs`, `flow.rs` |
+| [Life in standing water](docs/sea.md) | `sea.rs`, `shoal.rs`, `swing.rs`, `touch.rs` |
 | [Small life, trails, seeps and hanging curtains](docs/small.md) | `small.rs`, `crawl.rs`, `seep.rs`, `curtain.rs` |
 | [Walking, body shape, plant stands, shed leaves, senses and hunting](docs/walk.md) | `walk.rs`, `skin.rs`, `stand.rs`, `shed.rs`, `hunt.rs` |
+| [Caves sealed in the rock](docs/sealed.md) | `sealed.rs` |
 | [The sky](docs/sky.md) | `sky.rs` |
 | [Weather, and life in heat and cold](docs/weather.md) | `weather.rs`, `climate.rs`, `warmth.rs` |
 | [Sound, experimental](docs/sound.md) | `sound.rs`, `ear.rs`, `tone.rs` |
@@ -112,7 +115,7 @@ The library starts in [`src/world.rs`](src/world.rs).
 ## Change it
 
 - **To change what grows,** start with `--rates` and `--set`, then `src/law.rs`.
-- **To change the look,** replace `src/draw.rs` and `src/miniature.rs`. They only read the finished world.
+- **To change the look,** start with `src/draw.rs`, which paints the default look. To add a look beside it, use `src/look.rs`; `src/glass.rs` is an example, and it only reads the finished world.
 
 ## Tests
 

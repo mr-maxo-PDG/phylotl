@@ -31,7 +31,7 @@ What it decides:
 - `Canvas::explored` measures the largest cave in persons, the share of all cave it holds, what is still sealed, and how much is hall. `--grey` prints it.
 - The ground remembers what stood in each hollow (`Canvas::wall`), so beds carry on across the back of a cavern.
 - Falling sand chokes a narrow shaft at its mouth. Before, it ran through and stood as a pole in the cavern below.
-- Distant hills are drawn whole: `Canvas::solid_inside` fills what is hollow.
+- Distant hills are drawn whole: what is hollow in them is filled.
 
 ## Dens
 

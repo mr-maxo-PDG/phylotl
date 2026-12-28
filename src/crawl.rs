@@ -2,7 +2,7 @@ use crate::ground::{at, Cell, Ground, H, W};
 use crate::history::{Made, CW};
 use crate::rng::{fbm, hash, Rng};
 use crate::small::{off_the_surface, Small, Sprig};
-use crate::traffic::{cell, node, settle, smoothed, way_from, Hub, Ways, GN};
+use crate::traffic::{cell, node, settle_lazy, smoothed, way_from, Hub, Ways};
 use std::collections::BTreeMap;
 
 const MOST_LINES: f32 = 5.0;
@@ -32,17 +32,25 @@ pub struct Crawler { pub x: f32, pub y: f32, pub up: (f32, f32), pub way: (f32, 
 #[derive(Clone, Default)]
 pub struct Crawl { pub lines: Vec<Line> }
 
-fn footing(g: &Ground, seed: u64) -> Vec<f32> {
-    (0..GN).map(|n| {
-        let i = cell(n);
-        let (x, y) = (i % CW, i / CW);
-        if x < 4 || y < 4 || x >= W - 5 || y >= H - 5 { return 0.0; }
-        let i = at(x, y);
-        if !g.solid(i) { return 0.0; }
-        let beside_air = (1..=2usize).any(|d| [i - d, i + d, i - d * W, i + d * W].iter().any(|n| g.cell[*n] == Cell::Air));
-        let uneven = 0.5 + fbm(seed ^ 0x522, x as f32 / 16.0, y as f32 / 16.0);
-        if beside_air { uneven } else if g.matter(i).made == Made::Root { 0.55 * uneven } else { 0.0 }
-    }).collect()
+fn footing_at(g: &Ground, seed: u64, n: usize) -> f32 {
+    let i = cell(n);
+    let (x, y) = (i % CW, i / CW);
+    if x < 4 || y < 4 || x >= W - 5 || y >= H - 5 { return 0.0; }
+    let i = at(x, y);
+    if !g.solid(i) { return 0.0; }
+    let beside_air = (1..=2usize).any(|d| [i - d, i + d, i - d * W, i + d * W].iter().any(|n| g.cell[*n] == Cell::Air));
+    if !beside_air && g.matter(i).made != Made::Root { return 0.0; }
+    let uneven = 0.5 + fbm(seed ^ 0x522, x as f32 / 16.0, y as f32 / 16.0);
+    if beside_air { uneven } else { 0.55 * uneven }
+}
+
+fn has_footing(g: &Ground, n: usize) -> bool {
+    let i = cell(n);
+    let (x, y) = (i % CW, i / CW);
+    if x < 4 || y < 4 || x >= W - 5 || y >= H - 5 { return false; }
+    let i = at(x, y);
+    if !g.solid(i) { return false; }
+    (1..=2usize).any(|d| [i - d, i + d, i - d * W, i + d * W].iter().any(|n| g.cell[*n] == Cell::Air)) || g.matter(i).made == Made::Root
 }
 
 fn on_the_surface(g: &Ground, (x, y): (f32, f32)) -> Step {
@@ -75,24 +83,23 @@ fn in_order_of_luck(small: &Small, seed: u64) -> Vec<Sprig> {
 
 fn trails(g: &Ground, small: &Small, seed: u64) -> Vec<Trail> {
     let mut rng = Rng::new(seed ^ 0x522);
-    let mut ease = footing(g, seed);
     let on_foot = |x: f32, y: f32| x > 5.0 && y > 5.0 && x < W as f32 - 6.0 && y < H as f32 - 6.0;
-    let near_footing = |ease: &[f32], x: f32, y: f32| (0..25i32).map(|k| (x + (k % 5 - 2) as f32 * 2.0, y + (k / 5 - 2) as f32 * 2.0)).filter(|(a, b)| on_foot(*a, *b)).map(|(a, b)| node(a, b)).find(|n| ease[*n] > 0.0);
+    let near_footing = |x: f32, y: f32| (0..25i32).map(|k| (x + (k % 5 - 2) as f32 * 2.0, y + (k / 5 - 2) as f32 * 2.0)).filter(|(a, b)| on_foot(*a, *b)).map(|(a, b)| node(a, b)).find(|n| has_footing(g, *n));
     let by_luck = in_order_of_luck(small, seed ^ 0x521);
     let nest = by_luck[0];
-    let Some(hub) = near_footing(&ease, nest.x, nest.y) else { return vec![] };
+    let Some(hub) = near_footing(nest.x, nest.y) else { return vec![] };
     let many = 8 + (20.0 * rng.unit()) as usize;
     let mut hues = BTreeMap::new();
     for s in by_luck.iter().skip(1).take(many * 30) {
         if hues.len() >= many { break; }
         let far = (s.x - nest.x).hypot(s.y - nest.y);
         if !(NEAREST_MEAL_CELLS..FARTHEST_MEAL_CELLS).contains(&far) { continue; }
-        if let Some(n) = near_footing(&ease, s.x, s.y).filter(|n| *n != hub) { hues.insert(n, small.sorts[s.sort].form.hue); }
+        if let Some(n) = near_footing(s.x, s.y).filter(|n| *n != hub) { hues.insert(n, small.sorts[s.sort].form.hue); }
     }
     let sites: Vec<usize> = hues.keys().copied().collect();
     if sites.is_empty() { return vec![]; }
-    let used = settle(&mut ease, &Ways { along: 1.0, upright: 1.0, slanting: 1.0 }, &sites, &[Hub { at: hub, weight: 1.0 }], 0.8);
-    let places = smoothed(&used, PULLS_ON_A_TRAIL, &[hub], |x, y| on_foot(x, y) && ease[node(x, y)] > 0.0);
+    let used = settle_lazy(&Ways { along: 1.0, upright: 1.0, slanting: 1.0 }, &sites, &[Hub { at: hub, weight: 1.0 }], 0.8, |n| footing_at(g, seed, n));
+    let places = smoothed(&used, PULLS_ON_A_TRAIL, &[hub], |x, y| on_foot(x, y) && has_footing(g, node(x, y)));
     if used.is_empty() { return vec![]; }
     let way = way_from(&used, &places, hub);
     let mut beside: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -177,13 +184,12 @@ impl Crawl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{history::Canvas, land::Land, law::Rates};
 
-    fn grown(seed: u64) -> Ground { Ground::make(seed, &Rates::default(), Land::born(seed), &Canvas::make(seed)) }
+    fn grown(seed: u64) -> &'static Ground { crate::tests::plain_ground(seed) }
 
     #[test]
     fn crawlers_come_round_to_where_they_began() {
-        let crawl = grown(405).crawl;
+        let crawl = &grown(405).crawl;
         assert!(!crawl.lines.is_empty());
         let places = |sec: f32| -> Vec<(f32, f32)> { crawl.at(405, sec, 6.0).iter().map(|(_, c)| (c.x, c.y)).collect() };
         let (first, last) = (places(0.0), places(6.0));

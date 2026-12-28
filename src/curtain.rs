@@ -58,13 +58,12 @@ pub fn hang(g: &Ground, sorts: &[Sort]) -> Vec<Strand> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{history::Canvas, land::Land, law::Rates};
 
     #[test]
     fn strands_hang_from_rock_in_free_air_and_longest_where_it_is_wettest() {
         let (mut wet, mut dry, mut worlds) = (vec![], vec![], 0);
         for seed in [1u64, 4, 5, 8, 28, 405, 473, 521] {
-            let g = Ground::make(seed, &Rates::default(), Land::born(seed), &Canvas::make(seed));
+            let g = crate::tests::plain_ground(seed);
             let damp = damp_ceiling(&g);
             worlds += usize::from(g.small.strands.len() > 25);
             for s in &g.small.strands {

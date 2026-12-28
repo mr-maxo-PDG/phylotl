@@ -2,15 +2,15 @@
 use crate::body::Form;
 use crate::rng::Rng;
 use crate::growth::{self, Habit};
-use crate::body::{Body, Life};
+use crate::body::{Body, Life, Node};
 use crate::ground::{at, Cell, Ground, H, N, W};
 use crate::history::{Made, CH, CW};
 use crate::law::Powers;
 use crate::organ::{GUT, POD, PUMP, SAC};
+use crate::blade::thirst;
+pub use crate::pixels::{around, mean, C, OUT};
 use crate::rng::{fbm, hash, noise};
 
-/// Picture pixels per cell. Beds, joints and bodies are not stored on the grid, so they stay sharp between cells.
-pub const OUT: usize = 2;
 /// Samples per picture pixel side, averaged at the end.
 const FINE: usize = 2;
 pub const S: usize = OUT * FINE;
@@ -19,16 +19,17 @@ const PH: usize = H * S;
 const SUN: [f32; 3] = [-0.50, -0.72, 0.48];
 const CELLS_PER_RADIAN: f32 = W as f32 / 1.05;
 
-pub type C = [f32; 3];
 
 /// Where on the land a picture looks, how many samples a cell gets, its size, and whether bodies are cut open.
 struct View { x: f32, y: f32, z: f32, w: usize, h: usize, open: bool }
 const WORLD: View = View { x: 0.0, y: 0.0, z: S as f32, w: PW, h: PH, open: false };
 
+
 pub fn lerp(a: C, b: C, t: f32) -> C {
     let t = t.clamp(0.0, 1.0);
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
+
 pub fn mul(a: C, k: f32) -> C { [a[0] * k, a[1] * k, a[2] * k] }
 
 /// One sun and one sky for everything: shade is lit cool by the sky, sun is warm.
@@ -66,13 +67,6 @@ fn sunlight(g: &Ground, life: &Life) -> Vec<f32> {
     v
 }
 
-/// The four cells round a point and their weights.
-pub fn around(x: f32, y: f32) -> [(usize, f32); 4] {
-    let (x, y) = ((x - 0.5).clamp(0.0, W as f32 - 1.001), (y - 0.5).clamp(0.0, H as f32 - 1.001));
-    let (a, b) = (x as usize, y as usize);
-    let (u, v) = (x - a as f32, y - b as f32);
-    [(at(a, b), (1. - u) * (1. - v)), (at(a + 1, b), u * (1. - v)), (at(a, b + 1), (1. - u) * v), (at(a + 1, b + 1), u * v)]
-}
 const WHOLLY_SHUT_IN: f32 = 0.97;
 
 fn shut_in(g: &Ground, near: &[(usize, f32); 4], x: f32, y: f32) -> bool {
@@ -81,7 +75,6 @@ fn shut_in(g: &Ground, near: &[(usize, f32); 4], x: f32, y: f32) -> bool {
     shut > WHOLLY_SHUT_IN || shut + ragged > 0.5
 }
 
-pub fn mean(f: &[f32], q: &[(usize, f32); 4]) -> f32 { q.iter().map(|(i, w)| f[*i] * w).sum() }
 
 /// Light that has bounced: it fades slowly through cave air and fast through ground.
 fn bounce(g: &Ground) -> Vec<f32> {
@@ -98,15 +91,7 @@ fn bounce(g: &Ground) -> Vec<f32> {
 }
 
 fn blur(f: &[f32], r: usize) -> Vec<f32> {
-    let mut a = f.to_vec();
-    for _ in 0..2 { for (step, len, lines, next) in [(1usize, W, H, W), (W, H, W, 1usize)] {
-        let src = a.clone();
-        for l in 0..lines { for p in 0..len {
-            let (lo, hi) = (p.saturating_sub(r), (p + r).min(len - 1));
-            a[l * next + p * step] = (lo..=hi).map(|q| src[l * next + q * step]).sum::<f32>() / (hi - lo + 1) as f32;
-        } }
-    } }
-    a
+    crate::history::blur(f, W, H, r)
 }
 
 struct Face { tone: C, relief: f32, hard: f32 }
@@ -139,6 +124,12 @@ fn seen_aside(g: &Ground, (x, y): (f32, f32), (dx, dy): (f32, f32)) -> (f32, f32
 fn face_aside(g: &Ground, from: (f32, f32), off: (f32, f32)) -> Face { let (x, y) = seen_aside(g, from, off); face(g, x, y) }
 
 /// The cut face at any point: what the matter is mixed from colours it, how it was made gives it grain.
+pub fn grain(g: &Ground, x: f32, y: f32) -> f32 {
+    let near = at(x as usize, y as usize);
+    let q = around(x, y);
+    if q.iter().all(|(n, _)| (g.lay[*n] - g.lay[near]).abs() < 7.0) { mean(&g.lay, &q) } else { g.lay[near] - y.fract() }
+}
+
 fn face(g: &Ground, x: f32, y: f32) -> Face {
     let (x, y) = (x.clamp(1.0, W as f32 - 2.01), y.clamp(1.0, H as f32 - 2.01));
     // Contacts are scoured and pressed into each other, never ruled lines.
@@ -151,22 +142,27 @@ fn face(g: &Ground, x: f32, y: f32) -> Face {
     let q = around(x, y);
     let whole = q.iter().all(|(n, _)| (g.lay[*n] - g.lay[near]).abs() < 7.0 && (g.along[*n] - g.along[near]).abs() < 7.0);
     let (lay, along) = if whole { (mean(&g.lay, &q), mean(&g.along, &q)) } else { (g.lay[near] - y.fract(), g.along[near] + x.fract()) };
-    let grain = hash(g.seed ^ 3, (x * S as f32) as i64, (y * S as f32) as i64) - 0.5;
-    let mottle = fbm(g.seed ^ 45, x / 5.0, y / 3.5) - 0.5;
-    let fast = m.flow * m.flow;
-    let (gap, j) = g.joint(near, x, y);
-    let edge = |d: f32, w: f32| (1.0 - d / w).max(0.0);
-    let show = (hash(g.seed ^ 47, j as i64, b as i64) * 1.5 - 0.35).clamp(0.0, 1.0) * (0.45 + 0.8 * noise(g.seed ^ 48, x / 6.0, y / 6.0));
-    let chip = |x: f32, y: f32| fbm(g.seed ^ 49, x / 2.6, y / 1.9);
-    let rough = (chip(x, y) - chip(x + 0.35, y + 0.5)) * (1.5 * (noise(g.seed ^ 50, x / 17.0, y / 9.0) - 0.35).max(0.08));
-    let split = if gap > 0.0 { 0.12 * show * edge(gap, 1.6) } else { -0.08 * show * edge(-gap, 1.6) } - 0.38 * show * edge(gap.abs(), 0.35);
-    // Laminae: slack water lays them fine, a fast current coarse.
-    let lam = |h: f32| noise(g.seed ^ b ^ 0x1A, h * (1.3 - 0.8 * fast), along / 70.0);
-    let (l0, l1) = (lam(lay), lam(lay - 0.45));
     let lift = |v: f32| mul(m.tone, v);
     let toward = |o: (f32, f32)| o.0 * SUN[0] + o.1 * SUN[1];
+    let make_grain = || hash(g.seed ^ 3, (x * S as f32) as i64, (y * S as f32) as i64) - 0.5;
+    let make_mottle = || fbm(g.seed ^ 45, x / 5.0, y / 3.5) - 0.5;
+    let make_rough = || {
+        let chip = |x: f32, y: f32| fbm(g.seed ^ 49, x / 2.6, y / 1.9);
+        (chip(x, y) - chip(x + 0.35, y + 0.5)) * (1.5 * (noise(g.seed ^ 50, x / 17.0, y / 9.0) - 0.35).max(0.08))
+    };
+    let make_split = || {
+        let (gap, j) = g.joint(near, x, y);
+        let edge = |d: f32, w: f32| (1.0 - d / w).max(0.0);
+        let show = (hash(g.seed ^ 47, j as i64, b as i64) * 1.5 - 0.35).clamp(0.0, 1.0) * (0.45 + 0.8 * noise(g.seed ^ 48, x / 6.0, y / 6.0));
+        (if gap > 0.0 { 0.12 * show * edge(gap, 1.6) } else { -0.08 * show * edge(-gap, 1.6) }) - 0.38 * show * edge(gap.abs(), 0.35)
+    };
     let (tone, relief, stand) = match m.made {
         Made::Settled | Made::Blown => {
+            let (grain, mottle, rough, split) = (make_grain(), make_mottle(), make_rough(), make_split());
+            let fast = m.flow * m.flow;
+            // Laminae: slack water lays them fine, a fast current coarse.
+            let lam = |h: f32| noise(g.seed ^ b ^ 0x1A, h * (1.3 - 0.8 * fast), along / 70.0);
+            let (l0, l1) = (lam(lay), lam(lay - 0.45));
             let gust = if m.made == Made::Blown { 0.9 } else { (hash(g.seed ^ 43, b as i64, 3) + 0.7 * (noise(g.seed ^ 44, along / 34.0, lay / 9.0) - 0.5)).clamp(0.10, 1.0) };
             let (mut tone, mut lump) = (lift(0.80 + 0.30 * l0 * gust + 0.22 * mottle + grain * (0.05 + 0.12 * fast)), 0.0);
             if m.flow > 0.84 && m.made == Made::Settled {
@@ -177,6 +173,7 @@ fn face(g: &Ground, x: f32, y: f32) -> Face {
             (tone, (l0 - l1) * 0.40 * gust + rough + split + lump, (l0 - 0.5) * 0.7)
         }
         Made::Deep => {
+            let (grain, mottle, rough, split) = (make_grain(), make_mottle(), make_rough(), make_split());
             // Kneaded while soft: streaks of pale and dark grains, no beds.
             let fold = 1.6 * fbm(g.seed ^ 72, x / 16.0, y / 12.0);
             let streak = 0.62 * noise(g.seed ^ 71, along / 44.0, lay / (3.4 * g.zoom.clamp(0.7, 1.8)) + fold) + 0.38 * noise(g.seed ^ 70, along / 20.0, lay / 0.9 + fold);
@@ -189,6 +186,7 @@ fn face(g: &Ground, x: f32, y: f32) -> Face {
             (mul(tone, 0.96 + 0.2 * mottle), rough * 1.2 + split * 0.5, 0.0)
         }
         Made::Melt => {
+            let (mottle, rough, split) = (make_mottle(), make_rough(), make_split());
             // Set round gas pits, and shrunk into columns.
             let (d, off, id) = pebble(74, (x + 9.0 * noise(g.seed ^ 67, x / 21.0, y / 21.0)) / 3.6, y / 2.7);
             let pit = d < 0.62 * (id - 0.25) * (noise(g.seed ^ 66, x / 30.0, lay / 8.0) - 0.38).max(0.0) * 2.0;
@@ -196,6 +194,7 @@ fn face(g: &Ground, x: f32, y: f32) -> Face {
             (lift(if pit { 0.24 } else { glass + 0.14 * mottle }), rough * 1.4 + split * 1.5 - if pit { toward(off) } else { 0.0 }, 0.15)
         }
         Made::Grown => {
+            let rough = make_rough();
             // Laid by the living: rings, and the small rooms they lived in.
             let (d, off, id) = pebble(76, x / 1.5, y / 1.5);
             let ring = 0.5 + 0.5 * (lay * 1.1).sin();
@@ -203,6 +202,7 @@ fn face(g: &Ground, x: f32, y: f32) -> Face {
             if d < 0.36 { (lerp(tone, [58., 42., 46.], 0.55), rough * 0.4 - toward(off) * 0.9, 0.1) } else { (tone, rough * 0.4, 0.1) }
         }
         Made::Frozen => {
+            let (grain, mottle, rough, split) = (make_grain(), make_mottle(), make_rough(), make_split());
             // Packed snow: clear and white years, thin veils of dust that ran together, bubbles, and long blue cracks.
             let bend = 1.5 * noise(g.seed ^ 78, x / 30.0, y / 30.0);
             let flow = 0.6 * noise(g.seed ^ 77, along / 60.0, lay / 5.0 + bend) + 0.4 * noise(g.seed ^ 82, along / 24.0, lay / 1.1 + bend);
@@ -216,12 +216,14 @@ fn face(g: &Ground, x: f32, y: f32) -> Face {
             (c, rough * 0.8 + split * 0.8 + (flow - 0.5) * 0.22 - 0.5 * rift + if air { toward(off) * 0.8 } else { 0.0 }, (flow - 0.5) * 0.4)
         }
         Made::Vein => {
+            let rough = make_rough();
             // Grown in from both walls of the crack, so pale in the middle and dirty at the sides.
             let (d, _, id) = pebble(77, x / 0.9, y / 0.9);
             let c = lerp(lift(0.62), lerp(m.tone, [232., 228., 214.], 0.35), (0.75 - 0.30 * lay).clamp(0.0, 0.8));
             (mul(c, 0.80 + 0.30 * id - 0.18 * d), rough * 0.6, 0.2)
         }
         Made::Root => {
+            let (grain, rough) = (make_grain(), make_rough());
             let thick = 1.0 + 0.16 * (noise(g.seed ^ 91, along / 30.0, b as f32) - 0.5);
             let ridge = |lay: f32| noise(g.seed ^ 92, lay * 1.5 * thick + 1.8 * noise(g.seed ^ 93, along / 11.0, lay / 5.0), along / 26.0);
             let (here, beside) = (ridge(lay), ridge(lay - 0.4));
@@ -265,9 +267,11 @@ fn soil(g: &Ground, q: &[(usize, f32); 4], i: usize, x: f32, y: f32) -> C {
             let (qx, qy) = (cx + dx, cy + dy);
             if hash(g.seed ^ 74, qx, qy) > much { continue; }
             let (px, py) = (x - (qx as f32 + 0.2 + 0.6 * hash(71, qx, qy)) * sz, y - (qy as f32 + 0.2 + 0.6 * hash(72, qx, qy)) * sz);
+            let r = sz * (0.22 + 0.24 * hash(77, qx, qy));
+            let limit = 1.85 * r;
+            if px * px + py * py > limit * limit { continue; }
             let a = (hash(75, qx, qy) - 0.5) * 1.6;
             let (u, v) = (px * a.cos() + py * a.sin(), (py * a.cos() - px * a.sin()) * (1.3 + hash(76, qx, qy)));
-            let r = sz * (0.22 + 0.24 * hash(77, qx, qy));
             let d = (u.abs().powf(2.6) + v.abs().powf(2.6)).powf(1.0 / 2.6) / r * (0.85 + 0.35 * noise(g.seed ^ 78, x * 1.4, y * 1.4));
             if d < 1.0 { c = mul(lerp(from, [150., 140., 126.], 0.35 * hash(79, qx, qy)), 0.86 + (px * SUN[0] + py * SUN[1]) / r * 0.24); }
             else if d < 1.35 { c = mul(c, 0.72); }
@@ -281,7 +285,20 @@ fn soil(g: &Ground, q: &[(usize, f32); 4], i: usize, x: f32, y: f32) -> C {
 
 const LEAN_OF_FAR_CUTS: f32 = 0.24;
 
+fn sky_peaks_for_x(g: &Ground, x: f32) -> [f32; 3] {
+    let h104 = 0.35 + 1.0 * hash(g.seed ^ 104, 0, 0);
+    [0u64, 1, 2].map(|k| {
+        let ridge = |s: u64, w: f32| 1.0 - (noise(g.seed ^ s, x / w + 40.0 * k as f32, k as f32) - 0.5).abs() * 2.0;
+        let range = 0.58 * ridge(101, 520.0 - 120.0 * k as f32) + 0.24 * ridge(102, 150.0) + 0.09 * ridge(103, 41.0) + 0.05 * fbm(g.seed ^ 105, x / 6.0, k as f32);
+        H as f32 * [0.44, 0.26, 0.10][k as usize] * (range - 0.34).max(0.0) * 1.3 * h104
+    })
+}
+
 fn sky(g: &Ground, x: f32, y: f32) -> C {
+    sky_with_peaks(g, x, y, None)
+}
+
+fn sky_with_peaks(g: &Ground, x: f32, y: f32, precomputed_peaks: Option<&[f32; 3]>) -> C {
     let d = &g.day;
     let sun_y = H as f32 * (0.50 - 0.50 * d.sun_up);
     let sun = (-((x - W as f32 * 0.24) / (W as f32 * 0.21)).sq() - ((y - sun_y) / (H as f32 * 0.18)).sq()).exp() * (d.sun_up * 8.0 + 0.6).clamp(0.0, 1.0) * (1.0 - 0.8 * d.cover);
@@ -293,12 +310,10 @@ fn sky(g: &Ground, x: f32, y: f32) -> C {
     let veil = (0.30 * d.falls_mm_per_hour.sqrt()).min(0.55);
     let gloom = 1.0 - 0.30 * d.cover - 0.5 * veil * d.cover;
     // Land further back is this same world, elsewhere and smaller, going under in haze.
+    let peaks = precomputed_peaks.copied().unwrap_or_else(|| sky_peaks_for_x(g, x));
     for (k, zoom) in [(0u64, 4.2f32), (1, 2.7), (2, 1.7)] {
         let fx = x * zoom + 260.0 * k as f32 + 400.0 * hash(g.seed ^ 90, k as i64, 0);
-        // The furthest is the highest: whole ranges, which the near land only shows the feet of.
-        let ridge = |s: u64, w: f32| 1.0 - (noise(g.seed ^ s, x / w + 40.0 * k as f32, k as f32) - 0.5).abs() * 2.0;
-        let range = 0.58 * ridge(101, 520.0 - 120.0 * k as f32) + 0.24 * ridge(102, 150.0) + 0.09 * ridge(103, 41.0) + 0.05 * fbm(g.seed ^ 105, x / 6.0, k as f32);
-        let peak = H as f32 * [0.44, 0.26, 0.10][k as usize] * (range - 0.34).max(0.0) * 1.3 * (0.35 + 1.0 * hash(g.seed ^ 104, 0, 0));
+        let peak = peaks[k as usize];
         let fy = (y - H as f32 * (0.46 + 0.08 * k as f32) + peak) * zoom + g.skyline;
         if fy < 0.0 { continue; }
         let lean = if hash(g.seed ^ 106, k as i64, 0) < 0.5 { -LEAN_OF_FAR_CUTS } else { LEAN_OF_FAR_CUTS };
@@ -481,7 +496,13 @@ fn crystal(g: &Ground, (x, y): (f32, f32), near: usize, q: &[(usize, f32); 4], b
     [0, 1, 2].map(|k| body[k] + 78.0 * own * tint[k].powf(1.4))
 }
 
-pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) -> Vec<[u8; 3]> {
+pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) -> Vec<[u8; 3]> { render_with(g, life, elder, push, None) }
+
+pub fn render_with(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32, under: Option<&crate::sea_look::Under>) -> Vec<[u8; 3]> {
+    render_and_tell_covered(g, life, elder, push, under).0
+}
+
+pub fn render_and_tell_covered(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32, under: Option<&crate::sea_look::Under>) -> (Vec<[u8; 3]>, Vec<f32>) {
     let glow = bounce(g);
     let sun = sunlight(g, life);
     let warm = blur(&sun, 2);
@@ -502,9 +523,10 @@ pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) 
     let mut o = vec![[0.0f32; 3]; PW * PH];
     let mut hard = vec![false; PW * PH];
     let behind = back(g, elder, &glow);
+    let sky_peaks: Vec<[f32; 3]> = (0..PW).map(|px| sky_peaks_for_x(g, (px as f32 + 0.5) / S as f32)).collect();
     let rows = PH.div_ceil(8);
     std::thread::scope(|t| for (n, (o, hard)) in o.chunks_mut(rows * PW).zip(hard.chunks_mut(rows * PW)).enumerate() {
-    let (glow, warm, form, bulk, stain, behind, deep) = (&glow, &warm, &form, &bulk, &stain, &behind, &deep);
+    let (glow, warm, form, bulk, stain, behind, deep, sky_peaks) = (&glow, &warm, &form, &bulk, &stain, &behind, &deep, &sky_peaks);
     let crystal_bulk = &crystal_bulk;
     t.spawn(move || for qy in 0..o.len() / PW { for px in 0..PW {
         let py = qy + n * rows;
@@ -517,11 +539,20 @@ pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) 
         let solid = ((rock + loose + drip) * 0.3 + mean(&form, &q) * 0.7).max(drip);
         let l = mean(&glow, &q);
         let near = at((x as usize).min(W - 1), (y as usize).min(H - 1));
-        let f = if rock > 0.0 { Some(face(g, x, y)) } else { None };
+        let edge_w = (1.0 - (2.0 * solid - 1.0).abs()) * 2.0;
+        let mut f = None;
         // Hard laminae stand out of a wall and soft ones are cut back.
-        let bite = f.as_ref().map_or(0.0, |f| f.hard * 0.42 * rock) + (hash(5, px as i64 / 2, py as i64 / 2) - 0.5) * 0.3 * loose;
+        let bite = if edge_w > 0.0 {
+            let f_hard = if rock > 0.0 {
+                let evaluated = face(g, x, y);
+                let h = evaluated.hard;
+                f = Some(evaluated);
+                h * 0.42 * rock
+            } else { 0.0 };
+            f_hard + (hash(5, px as i64 / 2, py as i64 / 2) - 0.5) * 0.3 * loose
+        } else { 0.0 };
         let p = qy * PW + px;
-        if solid + bite * (1.0 - (2.0 * solid - 1.0).abs()) * 2.0 > 0.5 {
+        if solid + bite * edge_w > 0.5 {
             let slope = |d: f32, e: f32| mean(&bulk, &around(x + d, y + e)) - mean(&bulk, &around(x - d, y - e));
             let (nx, ny) = (-slope(1.2, 0.0), -slope(0.0, 1.2));
             let turn = nx * SUN[0] + ny * SUN[1];
@@ -552,9 +583,8 @@ pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) 
         } else if water > part[0] {
             let up = deep[near] + y.fract();
             let shut = f32::from(shut_in(g, &q, x, y));
-            const BLUE_LEFT_BY_DEEP_WATER: C = [22., 66., 84.];
             // Water has a colour of its own that thickens with depth; the far side of it is only more water.
-            let (pale, dark) = (lerp(mul(g.liquid, 1.75), [150., 196., 196.], 0.30), lerp(mul(g.liquid, 0.6), BLUE_LEFT_BY_DEEP_WATER, 0.6));
+            let (pale, dark) = (g.waters.pale, g.waters.dark);
             let sink = 1.0 - (-up / 58.0).exp();
             let far = lerp(pale, dark, sink);
             // Land under water goes under in it, a slice at a time.
@@ -577,7 +607,7 @@ pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) 
             let k = (0.34 + 0.62 * l) * (1.0 - 0.24 * shut) * (1.0 + f.relief * 0.9);
             o[p] = lerp(shine(g, f.tone, k * 1.05, 0.10 * k + 0.5 * mean(&warm, &q)), mul([46., 60., 82.], 0.30 + 0.8 * l), 0.36);
         } else {
-            let c = sky(g, x, y);
+            let c = sky_with_peaks(g, x, y, Some(&sky_peaks[px]));
             let b = behind[py * PW + px];
             o[p] = if b[0] < 0.0 { c } else { lerp(b, c, 0.50) };
         }
@@ -588,23 +618,48 @@ pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) 
     net(g, &glow, &mut o);
     lying_snow(g, &glow, &sun, &mut o);
     floating_ice(g, &glow, &sun, &mut o);
-    let dry = o.clone();
-    crate::miniature::sprigs(g, &glow, &sun, push, &mut o);
-    crate::miniature::curtains(g, &glow, &sun, push, &mut o);
-    crate::miniature::leaves(g, &glow, &sun, push, &mut o);
-    for (bi, b) in life.bodies.iter().enumerate().filter(|(_, b)| b.alive) {
-        fringe(&WORLD, g, b, bi, &glow, &sun, &hard, &mut o, true);
-        tissue(&WORLD, g, b, bi, &glow, &sun, &hard, &mut o);
-        fringe(&WORLD, g, b, bi, &glow, &sun, &hard, &mut o, false);
+    let standing = under.and_then(|u| crate::sea_look::behind(u, g, &glow, &sun, &mut o));
+    let has_water = g.cell.contains(&Cell::Water);
+    let dry = if has_water { o.clone() } else { Vec::new() };
+    let nothing_passes = crate::brush::Brush::default();
+    let given = under.map_or(crate::brush::Now { brush: &nothing_passes, sec: 0.0 }, |u| crate::brush::Now { brush: &u.moment.wind.brush, sec: u.moment.sec });
+    crate::miniature::sprigs(g, &glow, &sun, push, &given, &mut o);
+    crate::miniature::curtains(g, &glow, &sun, push, &given, &mut o);
+    crate::miniature::leaves(g, &glow, &sun, push, &given, &mut o);
+    let whole = Window { left: 0, top: 0, right: PW, bottom: PH };
+    let seen_through_water = |o: &mut [C], was: &[C], place: Window| for py in place.top..place.bottom { for px in place.left..place.right {
+        let (p, i) = (py * PW + px, at(px / S, py / S));
+        if g.cell[i] == Cell::Water && o[p] != was[(py - place.top) * (place.right - place.left) + px - place.left] { o[p] = lerp(o[p], mul(g.waters.seen_through, 0.45 + 0.75 * glow[i]), 0.42); }
+    } };
+    let body = |o: &mut [C], bi: usize| {
+        let b = &life.bodies[bi];
+        fringe(&WORLD, g, b, bi, &glow, &sun, &hard, o, true);
+        tissue(&WORLD, g, b, bi, &glow, &sun, &hard, o);
+        fringe(&WORLD, g, b, bi, &glow, &sun, &hard, o, false);
+    };
+    let mut as_a_body: Vec<C> = vec![];
+    let alive = || life.bodies.iter().enumerate().filter(|(_, b)| b.alive).map(|(bi, _)| bi);
+    if let (Some(under), Some(standing)) = (under, &standing) {
+        seen_through_water(&mut o, &dry, whole);
+        as_a_body = vec![NONE; PW * PH];
+        for what in from_far_to_near(g, &alive().collect::<Vec<_>>(), under) { match what {
+            Drawn::InTheSea(what) => crate::sea_look::draw_one(what, standing, under, g, &glow, &sun, &mut o),
+            Drawn::Body(bi) => {
+                let place = Window::round(&life.bodies[bi]);
+                let was: Vec<C> = (place.top..place.bottom).flat_map(|py| o[py * PW + place.left..py * PW + place.right].to_vec()).collect();
+                body(&mut o, bi);
+                caps(g, life, bi, &glow, &sun, &mut o);
+                seen_through_water(&mut o, &was, place);
+                place.points().zip(&was).filter(|(p, was)| o[*p] != **was).for_each(|(p, _)| as_a_body[p] = o[p]);
+            }
+        } }
+    } else {
+        for bi in alive() { body(&mut o, bi); }
+        for bi in alive() { caps(g, life, bi, &glow, &sun, &mut o); }
+        if has_water { seen_through_water(&mut o, &dry, whole); }
     }
-    caps(g, life, &glow, &sun, &mut o);
-    // What stands in water is seen through it.
-    for py in 0..PH { for px in 0..PW {
-        let i = at(px / S, py / S);
-        if g.cell[i] != Cell::Water { continue; }
-        let p = py * PW + px;
-        if o[p] != dry[p] { o[p] = lerp(o[p], mul(lerp(g.liquid, [90., 130., 136.], 0.25), 0.45 + 0.75 * glow[i]), 0.42); }
-    } }
+    if let Some(under) = under { crate::sea_look::before(under, g, &glow, &sun, &mut o); }
+    let covered: Vec<bool> = as_a_body.iter().zip(&o).map(|(body, now)| *body != NONE && body != now).collect();
     lamps(g, life, &mut o);
     // Falling water breaks into strands and catches the sky.
     for &(x, y) in &g.fall { for sy in 0..S { for sx in 0..2 * S {
@@ -616,13 +671,51 @@ pub fn render(g: &Ground, life: &Life, elder: &Life, push: &dyn Fn(f32) -> f32) 
     } } }
     // Not every place has something near the eye.
     if g.sill.iter().flatten().sum::<f32>() > 0.4 * (W * 9) as f32 && hash(g.seed ^ 110, 0, 0) < 0.32 { front(g, elder, &mut o); }
-    (0..W * OUT * H * OUT).map(|p| {
+    let covered = if covered.is_empty() { vec![] } else { (0..W * OUT * H * OUT).map(|p| {
+        let (x, y) = (p % (W * OUT), p / (W * OUT));
+        (0..FINE * FINE).filter(|k| covered[(y * FINE + k / FINE) * PW + x * FINE + k % FINE]).count() as f32 / (FINE * FINE) as f32
+    }).collect() };
+    let pixels = (0..W * OUT * H * OUT).map(|p| {
         let (x, y) = (p % (W * OUT), p / (W * OUT));
         let mut c = [0.0f32; 3];
         for dy in 0..FINE { for dx in 0..FINE { for k in 0..3 { c[k] += o[(y * FINE + dy) * PW + x * FINE + dx][k] / (FINE * FINE) as f32; } } }
         // Soft shoulder and toe, so nothing burns out or goes dead black.
         c.map(|v| { let v = (v / 255.0).max(0.0); let v = v * 1.12 / (1.0 + 0.12 * v * v * v); ((v * v * (3.0 - 2.0 * v.min(1.0)) * 0.30 + v * 0.70 + 0.012).clamp(0.0, 1.0) * 255.0) as u8 })
-    }).collect()
+    }).collect();
+    (pixels, covered)
+}
+
+pub fn keep_light_behind_what_covers_it(lit: &mut [[u8; 3]], unlit: &[[u8; 3]], covered: &[f32]) {
+    for ((lit, unlit), covered) in lit.iter_mut().zip(unlit).zip(covered).filter(|(_, covered)| **covered > 0.0) {
+        for k in 0..3 { lit[k] = (f32::from(lit[k]) + covered * (f32::from(unlit[k]) - f32::from(lit[k]))) as u8; }
+    }
+}
+
+enum Drawn { InTheSea(crate::sea_look::Stands), Body(usize) }
+
+fn from_far_to_near(g: &Ground, bodies: &[usize], under: &crate::sea_look::Under) -> Vec<Drawn> {
+    let mut depths: Vec<f32> = bodies.iter().map(|bi| hash(g.seed ^ 0xDE9, *bi as i64, 0)).collect();
+    depths.sort_by(f32::total_cmp);
+    let mut all: Vec<(f32, Drawn)> = crate::sea_look::by_depth(under).into_iter().map(|(depth, what)| (depth, Drawn::InTheSea(what))).collect();
+    all.extend(depths.into_iter().zip(bodies).map(|(depth, bi)| (depth, Drawn::Body(*bi))));
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    all.into_iter().map(|(_, what)| what).collect()
+}
+
+#[derive(Clone, Copy)]
+struct Window { left: usize, top: usize, right: usize, bottom: usize }
+
+impl Window {
+    fn points(self) -> impl Iterator<Item = usize> { (self.top..self.bottom).flat_map(move |py| (self.left..self.right).map(move |px| py * PW + px)) }
+
+    fn round(b: &Body) -> Self {
+        const FARTHEST_A_LEAF_OR_CAP_REACHES_CELLS: f32 = 60.0;
+        let (left, top, right, bottom) = b.n.iter().filter(|n| n.alive).fold((f32::MAX, f32::MAX, 0.0f32, 0.0f32), |m, n| (m.0.min(n.x), m.1.min(n.y), m.2.max(n.x), m.3.max(n.y)));
+        let point = |v: f32, most: usize| ((v * S as f32).max(0.0) as usize).min(most);
+        let r = FARTHEST_A_LEAF_OR_CAP_REACHES_CELLS;
+        let (left, top) = (point(left - r, PW), point(top - r, PH));
+        Window { left, top, right: point(right + r, PW).max(left), bottom: point(bottom + r, PH).max(top) }
+    }
 }
 
 const NONE: C = [-1.0; 3];
@@ -649,27 +742,51 @@ fn net(g: &Ground, glow: &[f32], o: &mut [C]) {
         let h = |k: i64| hash(g.seed ^ 0x3EB, n as i64, k);
         // Hairs are short, and thickest on the thin young cords.
         let hairs = [0i64, 1, 2].map(|k| { let (a, l) = (dy.atan2(dx) + (h(k) - 0.5) * 3.6, (0.8 + 3.6 * h(k + 9)) * (1.2 - 0.6 * t.r).max(0.3)); (t.a.0 + dx * h(k + 5), t.a.1 + dy * h(k + 5), a.cos() * l, a.sin() * l) });
-        dot(o, (t.a.0 + t.b.0) * 0.5, (t.a.1 + t.b.1) * 0.5, dx.hypot(dy) * 0.5 + 4.5, |x, y, c| {
-            let (x, y) = (x + 0.9 * (noise(g.seed ^ 108, x / 2.4, y / 2.4) - 0.5), y + 0.9 * (noise(g.seed ^ 109, x / 2.4, y / 2.4) - 0.5));
-            let near = |ax: f32, ay: f32, dx: f32, dy: f32| { let u = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy).max(1e-4)).clamp(0.0, 1.0); (u, (x - ax - dx * u).hypot(y - ay - dy * u)) };
-            if open(x, y) { return None; }
-            let (_, d) = near(t.a.0, t.a.1, dx, dy);
-            let hair = hairs.iter().map(|(ax, ay, dx, dy)| { let (u, d) = near(*ax, *ay, *dx, *dy); if d < 0.13 * (1.0 - 0.6 * u) { 0.55 * (1.0 - u) } else { 0.0 } }).fold(0.0, f32::max);
-            if d >= t.r && hair <= 0.0 { return None; }
+        let mut min_x = t.a.0.min(t.b.0) - t.r;
+        let mut max_x = t.a.0.max(t.b.0) + t.r;
+        let mut min_y = t.a.1.min(t.b.1) - t.r;
+        let mut max_y = t.a.1.max(t.b.1) + t.r;
+        for (ax, ay, hdx, hdy) in hairs {
+            min_x = min_x.min(ax.min(ax + hdx) - 0.2);
+            max_x = max_x.max(ax.max(ax + hdx) + 0.2);
+            min_y = min_y.min(ay.min(ay + hdy) - 0.2);
+            max_y = max_y.max(ay.max(ay + hdy) + 0.2);
+        }
+        let s = S as f32;
+        let py0 = ((min_y - 0.5) * s).max(0.0) as usize;
+        let py1 = (((max_y + 0.5) * s).max(0.0) as usize).min(PH - 1);
+        let px0 = ((min_x - 0.5) * s).max(0.0) as usize;
+        let px1 = (((max_x + 0.5) * s).max(0.0) as usize).min(PW - 1);
+        let inv_len2 = 1.0 / (dx * dx + dy * dy).max(1e-4);
+        for py in py0..=py1 { for px in px0..=px1 {
+            let p = py * PW + px;
+            let (rx, ry) = ((px as f32 + 0.5) / s, (py as f32 + 0.5) / s);
+            let (x, y) = (rx + 0.9 * (noise(g.seed ^ 108, rx / 2.4, ry / 2.4) - 0.5), ry + 0.9 * (noise(g.seed ^ 109, rx / 2.4, ry / 2.4) - 0.5));
+            if open(x, y) { continue; }
+            let u = (((x - t.a.0) * dx + (y - t.a.1) * dy) * inv_len2).clamp(0.0, 1.0);
+            let d = (x - t.a.0 - dx * u).hypot(y - t.a.1 - dy * u);
+            let mut hair = 0.0f32;
+            for (ax, ay, hdx, hdy) in hairs {
+                let hu = (((x - ax) * hdx + (y - ay) * hdy) / (hdx * hdx + hdy * hdy).max(1e-4)).clamp(0.0, 1.0);
+                let hd = (x - ax - hdx * hu).hypot(y - ay - hdy * hu);
+                if hd < 0.13 * (1.0 - 0.6 * hu) { hair = hair.max(0.55 * (1.0 - hu)); }
+            }
+            if d >= t.r && hair <= 0.0 { continue; }
             let l = mean(glow, &around(x, y));
-            Some(if d < t.r { { let skin = 0.72 + 0.50 * noise(g.seed ^ 106, x / 0.7, y / 0.7) - 0.16 * (d / t.r).cube(); lerp(c, mul(lerp(pale, hue, 0.45 * noise(g.seed ^ 107, x / 5.0, y / 5.0)), (0.62 + 0.42 * l) * skin), (0.30 + 0.75 * t.r).min(0.86) * (1.0 - 0.6 * (d / t.r).cube())) } } else { lerp(c, mul(pale, 0.55 + 0.4 * l), hair) })
-        });
+            let c = o[p];
+            o[p] = if d < t.r { let skin = 0.72 + 0.50 * noise(g.seed ^ 106, x / 0.7, y / 0.7) - 0.16 * (d / t.r).cube(); lerp(c, mul(lerp(pale, hue, 0.45 * noise(g.seed ^ 107, x / 5.0, y / 5.0)), (0.62 + 0.42 * l) * skin), (0.30 + 0.75 * t.r).min(0.86) * (1.0 - 0.6 * (d / t.r).cube())) } else { lerp(c, mul(pale, 0.55 + 0.4 * l), hair) };
+        } }
     }
     for (n, t) in g.net.fruits.iter().enumerate() {
         let (f, hue, pale, b_hue) = inks[t.kind];
         let h = |k: i64| hash(g.seed ^ 0x3EC, n as i64, k);
         // From a floor or a wall a stalk turns up; from a roof it hangs.
         let up = if t.off_wall.1 > 0.4 { 1.0 } else { -1.0 };
-        let (lean, tall) = ((h(1) - 0.5) * 0.8, t.size);
-        let stem = |v: f32| (t.x + t.off_wall.0 * tall * v * (1.0 - 0.6 * v) + lean * tall * 0.4 * v * v, t.y + t.off_wall.1 * tall * v * (1.0 - 0.6 * v) + up * tall * 0.6 * v * v);
+        let tall = t.size;
+        let stem = |v: f32| t.stalk(g.seed, n, v);
         let head = tall * (0.20 + 0.30 * f.blade) * (0.8 + 0.4 * h(2));
         let (hx, hy) = stem(1.0);
-        let thin = (tall * (0.025 + 0.05 * f.tuft)).max(0.22);
+        let thin = t.thin(&f);
         dot(o, (t.x + hx) * 0.5, (t.y + hy) * 0.5, tall * 0.75 + head * 2.4, |x, y, c| {
             if !open(x, y) { return None; }
             // Nothing grown has a ruled edge.
@@ -716,14 +833,15 @@ fn net(g: &Ground, glow: &[f32], o: &mut [C]) {
 /// Light from the living and from crystals, laid over everything near it: a tight core and a wide spill.
 fn lamps(g: &Ground, life: &Life, o: &mut [C]) {
     let mut f = [vec![0.0f32; N], vec![0.0f32; N], vec![0.0f32; N]];
-    let mut any = false;
+    let mut any_f = false;
+    let mut any_own = false;
     for b in life.bodies.iter().filter(|b| b.alive && b.t.form.glow > 0.5) {
         let p = pigment(b.t.form.hue);
         let top = p[0].max(p[1]).max(p[2]);
         let c = p.map(|v| (v / top).powf(1.6));
         for n in b.n.iter().filter(|n| n.alive && n.air) {
             for (i, w) in around(n.x, n.y) { let v = b.lit(n) * w * g.shut[i].max(0.35); for k in 0..3 { f[k][i] += v * c[k]; } }
-            any = true;
+            any_f = true;
         }
     }
     let lights: Vec<C> = g.net.kinds.iter().map(|k| {
@@ -732,56 +850,65 @@ fn lamps(g: &Ground, life: &Life, o: &mut [C]) {
         p.map(|v| (v / top).powf(1.6))
     }).collect();
     let mut add = |kind: usize, x: f32, y: f32, v: f32| for (i, w) in around(x, y) { for k in 0..3 { f[k][i] += v * w * g.shut[i].max(0.12) * lights[kind][k]; } };
-    for t in &g.net.threads { add(t.kind, t.a.0, t.a.1, 0.026 * t.r); any = true; }
-    for t in &g.net.fruits { add(t.kind, t.x + t.off_wall.0 * t.size * 0.75, t.y + t.off_wall.1 * t.size * 0.75, 0.10 * t.size); }
+    for t in &g.net.threads { add(t.kind, t.a.0, t.a.1, 0.026 * t.r); any_f = true; }
+    for t in &g.net.fruits { add(t.kind, t.x + t.off_wall.0 * t.size * 0.75, t.y + t.off_wall.1 * t.size * 0.75, 0.10 * t.size); any_f = true; }
     let mut own = [vec![0.0f32; N], vec![0.0f32; N], vec![0.0f32; N]];
     for i in 0..N {
         if g.gleam[i] < 0.02 || g.cell[i] != Cell::Rock || g.matter(i).made != Made::Crystal { continue; }
         let t = g.matter(i).tone;
         let top = t[0].max(t[1]).max(t[2]).max(1.0);
         for k in 0..3 { own[k][i] = g.gleam[i] * (0.04 + 0.96 * g.shut[i]) * (t[k] / top).powf(1.4); }
-        any = true;
+        any_own = true;
     }
-    let own: Vec<Vec<f32>> = own.iter().map(|v| blur(v, 13)).collect();
-    if !any { return; }
-    let near: Vec<Vec<f32>> = f.iter().map(|v| blur(v, 1)).collect();
-    let wide: Vec<Vec<f32>> = f.iter().map(|v| blur(v, 9)).collect();
-    for p in 0..PW * PH {
-        let q = around((p % PW) as f32 / S as f32, (p / PW) as f32 / S as f32);
-        for k in 0..3 {
-            let (a, b) = (mean(&near[k], &q), mean(&wide[k], &q));
-            let c = mean(&own[k], &q);
-            if c > 1e-3 { o[p][k] += (30.0 + 0.45 * o[p][k]) * (c * 2.4).min(1.0); }
-            if a + b > 1e-4 { o[p][k] += 150.0 * (a * 5.0).min(1.0) + (62.0 + 0.9 * o[p][k]) * (b * 26.0).min(1.1); }
+    if !any_f && !any_own { return; }
+    let own: Option<[Vec<f32>; 3]> = any_own.then(|| [blur(&own[0], 13), blur(&own[1], 13), blur(&own[2], 13)]);
+    let near_wide: Option<([Vec<f32>; 3], [Vec<f32>; 3])> = any_f.then(|| ([blur(&f[0], 1), blur(&f[1], 1), blur(&f[2], 1)], [blur(&f[0], 9), blur(&f[1], 9), blur(&f[2], 9)]));
+    // Mark cells that can affect any of their S x S samples.
+    let mut active = vec![false; N];
+    for i in 0..N {
+        let mut v = 0.0f32;
+        if let Some(own) = &own { v = v.max(own[0][i]).max(own[1][i]).max(own[2][i]); }
+        if let Some((near, wide)) = &near_wide {
+            for k in 0..3 { v = v.max(near[k][i] + wide[k][i]); }
+        }
+        if v > 1e-4 { active[i] = true; }
+    }
+    for cy in 0..H {
+        for cx in 0..W {
+            let mut any_here = false;
+            for dy in 0..=2usize {
+                let ny = (cy + dy).saturating_sub(1).min(H - 1);
+                for dx in 0..=2usize {
+                    let nx = (cx + dx).saturating_sub(1).min(W - 1);
+                    if active[ny * W + nx] { any_here = true; break; }
+                }
+                if any_here { break; }
+            }
+            if !any_here { continue; }
+            for sy in 0..S {
+                let py = cy * S + sy;
+                let fy = py as f32 / S as f32;
+                let row = py * PW;
+                for sx in 0..S {
+                    let px = cx * S + sx;
+                    let q = around(px as f32 / S as f32, fy);
+                    let p = row + px;
+                    for k in 0..3 {
+                        if let Some(own) = &own {
+                            let c = mean(&own[k], &q);
+                            if c > 1e-3 { o[p][k] += (30.0 + 0.45 * o[p][k]) * (c * 2.4).min(1.0); }
+                        }
+                        if let Some((near, wide)) = &near_wide {
+                            let (a, b) = (mean(&near[k], &q), mean(&wide[k], &q));
+                            if a + b > 1e-4 { o[p][k] += 150.0 * (a * 5.0).min(1.0) + (62.0 + 0.9 * o[p][k]) * (b * 26.0).min(1.1); }
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
-/// A plain standing figure, so a picture can be read for size: one in the open, one in a cave if there is one.
-pub fn figures(g: &Ground, tall: f32, px: &mut [[u8; 3]]) {
-    let (pw, out) = (W * OUT, OUT as f32);
-    let half = (tall * 0.16) as usize + 1;
-    for cave in [false, true] {
-        let fits = |x: usize, y: usize| {
-            let i = at(x, y);
-            g.solid(i) && !g.solid(i - W) && g.under[i - W] == cave && (y as f32) > tall + 4.0
-                && (1..(tall as usize)).all(|d| [x - half, x, x + half].iter().all(|a| !g.solid(at(*a, y - d - 3)) && g.cell[at(*a, y - d)] != Cell::Water))
-                && g.solid(at(x - half, y + 3)) && g.solid(at(x + half, y + 3))
-        };
-        let mut spots: Vec<(usize, usize, usize)> = vec![];
-        for x in half + 2..W - half - 2 { for y in 4..H - 5 { if fits(x, y) { spots.push((x.abs_diff(W * 2 / 5), x, y)); break; } } }
-        let Some(&(_, x, y)) = spots.iter().min() else { continue };
-        let (fx, fy) = (x as f32, y as f32);
-        for b in ((fy - tall - 1.0) * out) as usize..(fy * out) as usize { for a in ((fx - half as f32 * 1.6) * out) as usize..((fx + half as f32 * 1.6) * out) as usize {
-            let (u, v) = ((a as f32 / out - fx) / tall, (fy - b as f32 / out) / tall);
-            let head = (u / 0.075).hypot((v - 0.915) / 0.085) < 1.0;
-            let trunk = (0.44..0.83).contains(&v) && u.abs() < 0.075 + 0.055 * ((v - 0.44) / 0.39);
-            let legs = v < 0.46 && (u.abs() - 0.055).abs() < 0.036;
-            let arms = (0.42..0.80).contains(&v) && (u.abs() - 0.155).abs() < 0.024;
-            if head || trunk || legs || arms { let p = &mut px[b * pw + a]; *p = [p[0] / 5 + 190, p[1] / 5 + 190, p[2] / 5 + 184]; }
-        } }
-    }
-}
 
 pub fn flyers(g: &Ground, seen: &[crate::fly::Seen], lines: &[usize], px: &mut [[u8; 3]]) {
     let (pw, ph, out) = (W * OUT, H * OUT, OUT as f32);
@@ -958,13 +1085,11 @@ pub fn pigment(h: f32) -> C {
     lerp(p[t as usize], p[t as usize + 1], t.fract())
 }
 
-/// 0 where water comes easily, 1 where it is the scarce thing.
-fn thirst(b: &Body) -> f32 { ((b.price[1] - 1.0) / 0.9).clamp(0.0, 1.0) }
 
 /// Matter-eaters that stand hold their young out under a cap, wide as what the stem brings up.
-fn caps(g: &Ground, life: &Life, glow: &[f32], sun: &[f32], o: &mut [C]) {
+fn caps(g: &Ground, life: &Life, of: usize, glow: &[f32], sun: &[f32], o: &mut [C]) {
     let s = S as f32;
-    for (bi, b) in life.bodies.iter().enumerate().filter(|(_, b)| b.alive && b.walk.is_none() && b.t.taste > 0.62 && b.t.stiff > 0.3) {
+    for (bi, b) in life.bodies.iter().enumerate().filter(|(bi, b)| *bi == of && b.alive && b.walk.is_none() && b.t.taste > 0.62 && b.t.stiff > 0.3) {
         for n in b.n.iter().filter(|n| n.alive && n.air && n.link.len() == 1 && n.run > 0.0) {
             let f = b.t.form;
             let wide = n.s.powf(0.9) * (1.0 + 1.6 * b.t.hoard + 2.2 * f.blade + 0.10 * n.run / b.s).min(8.0) * (1.25 - 0.9 * f.beat * f.beat);
@@ -978,11 +1103,11 @@ fn caps(g: &Ground, life: &Life, glow: &[f32], sun: &[f32], o: &mut [C]) {
                 let (x, y) = (((px as f32 + 0.5) / s - n.x) / wide, ((py as f32 + 0.5) / s - n.y) / tall);
                 let e = x * x + y * y;
                 let i = at((px / S).min(W - 1), (py / S).min(H - 1));
-                let rim = 0.10 * f.cut * (x * 9.0 + n.x).sin();
+                let rim = 0.10 * f.cut * (x * 9.0 + n.rest().x).sin();
                 let out = if ball { false } else if cup { y < -0.12 + rim } else { y > 0.22 * (1.0 - x * x) + rim };
                 if g.solid(i) || e > 1.0 || out { continue; }
                 let gill = if ball { false } else if cup { y < 0.10 - 0.2 * x * x } else { y > 0.02 + rim };
-                let spot = noise(bi as u64 ^ 0xCA, x * (2.0 + 5.0 * f.tuft) + n.x, y * (2.0 + 5.0 * f.tuft)) > 0.55 + 0.45 * f.cut;
+                let spot = noise(bi as u64 ^ 0xCA, x * (2.0 + 5.0 * f.tuft) + n.rest().x, y * (2.0 + 5.0 * f.tuft)) > 0.55 + 0.45 * f.cut;
                 let c = if gill { mul(tone, 0.45 + 0.3 * ((x * wide * 5.0).sin() > 0.0) as u8 as f32) } else if spot { lerp(tone, [226., 217., 204.], 0.6) } else { tone };
                 let turn = (x * SUN[0] + y * SUN[1] + (1.0 - e).sqrt() * SUN[2]).max(0.0);
                 o[py * PW + px] = shine(g, c, (0.3 + 0.7 * l) * (0.75 - 0.35 * y), lit * turn);
@@ -1071,7 +1196,7 @@ fn organs(v: &View, b: &Body, glow: &[f32], soft: f32, hard: &[bool], o: &mut [C
             let p = py * v.w + px;
             if hard[p] { continue; }
             let (x, y) = (v.x + (px as f32 + 0.5) / s - cx, v.y + (py as f32 + 0.5) / s - cy);
-            let (u, w) = ((x * dx + y * dy) / long, (y * dx - x * dy) / wide);
+            let (u, w) = ((x * dx + y * dy) / long, (y * dx - x * dy) / wide * hand_of(n));
             let lump = 1.0 + 1.1 * (noise(odd, u * 1.3 + 9.0, w * 1.3 + 9.0) - 0.42) + 0.3 * (noise(odd ^ 0x51, u * 4.0 + 9.0, w * 4.0 + 9.0) - 0.5);
             let e = u.hypot(w * (1.0 + 0.45 * u)) * lump.max(0.75);
             if e > 1.0 { continue; }
@@ -1380,6 +1505,30 @@ fn senses(v: &View, g: &Ground, b: &Body, glow: &[f32], sun: &[f32], hard: &[boo
     }
 }
 
+fn hand_of(n: &Node) -> f32 { if n.rest().mirrored { -1.0 } else { 1.0 } }
+
+fn drawn_thickness(r: f32, s: f32) -> f32 { (r * 1.12 - 0.22 * s.min(1.0)).max(0.30 * s.min(1.0)).max(0.12) }
+
+#[derive(Clone, Copy)]
+struct Place { x: f32, y: f32, way: (f32, f32), long: f32, side: f32, below: f32, thick: f32 }
+
+impl Place {
+    fn along(&self) -> f32 { (self.x * self.way.0 + self.y * self.way.1) / self.long }
+
+    fn at_rest(self, n: &Node, m: &Node, s: f32, (ox, oy): (f32, f32)) -> Place {
+        let (a, b) = (n.rest(), m.rest());
+        let stands = |n: &Node| (n.x, n.y, n.r);
+        if !a.mirrored && (a.x, a.y, a.r) == stands(n) && (b.x, b.y, b.r) == stands(m) { return self; }
+        let way = (b.x - a.x, b.y - a.y);
+        let long = way.0.hypot(way.1).max(1e-3);
+        let swollen = drawn_thickness(a.r + (b.r - a.r) * s, n.s) / drawn_thickness(n.r + (m.r - n.r) * s, n.s);
+        let past_the_end = (ox * self.way.0 + oy * self.way.1) / self.long * swollen;
+        let side = self.side * swollen * hand_of(n);
+        let off = ((way.0 * past_the_end - way.1 * side) / long, (way.1 * past_the_end + way.0 * side) / long);
+        Place { x: a.x + way.0 * s + off.0, y: a.y + way.1 * s + off.1, way, long, side, below: off.1, thick: self.thick * swollen }
+    }
+}
+
 fn tissue(v: &View, g: &Ground, b: &Body, bi: usize, glow: &[f32], sun: &[f32], hard: &[bool], o: &mut [C]) {
     let s = v.z;
     let peak = b.n.iter().filter(|n| n.alive).map(|n| n.flux).fold(1e-6, f32::max);
@@ -1390,26 +1539,37 @@ fn tissue(v: &View, g: &Ground, b: &Body, bi: usize, glow: &[f32], sun: &[f32], 
     let (whole, b) = (b, &curved);
     let walks = b.walk.is_some();
     if walks && !v.open { shoots(v, g, whole, glow, sun, hard, o); }
+    let wood_base = lerp(lerp([84., 72., 64.], [124., 102., 82.], t.stiff), [134., 136., 118.], t.hoard * t.hoard * 0.8);
+    let wood_base = lerp(wood_base, [138., 98., 122.], (t.taste - 0.55).max(0.0) * 1.8);
+    let wood_base = lerp(lerp(wood_base, pigment(t.form.hue), 0.22), b.tone, 0.38);
+    let rough = 0.5 * (1.0 - 0.75 * t.hoard);
+    let skin_base = lerp(lerp([176., 88., 84.], [214., 164., 120.], t.reach), [116., 146., 84.], (0.6 - t.taste).max(0.0) * 1.6);
+    let skin_base = lerp(lerp(skin_base, pigment(t.form.hue), 0.55), b.tone, 0.15);
     for (ni, n) in b.n.iter().enumerate().filter(|(_, n)| n.alive) {
+        let bark = lerp(wood_base, [150., 116., 84.], if n.air { 0.0 } else { 0.85 });
+        let f_flux = (n.flux / peak).sqrt();
         for &c in n.link.iter().filter(|c| **c as usize > ni) {
             let m = &b.n[c as usize];
             let (dx, dy) = (m.x - n.x, m.y - n.y);
             let len = dx.hypot(dy).max(1e-3);
+            let inv_len2 = 1.0 / (len * len);
             let r0 = n.r.max(m.r) * if walks { 3.0 } else { 1.5 } + 1.0;
             let (y0, y1) = (((n.y.min(m.y) - r0 - v.y) * s).max(1.0) as usize, ((n.y.max(m.y) + r0 - v.y) * s).min(v.h as f32 - 2.0) as usize);
             let (x0, x1) = (((n.x.min(m.x) - r0 - v.x) * s).max(1.0) as usize, ((n.x.max(m.x) + r0 - v.x) * s).min(v.w as f32 - 2.0) as usize);
             for py in y0..=y1 { for px in x0..=x1 {
                 let (x, y) = (v.x + (px as f32 + 0.5) / s, v.y + (py as f32 + 0.5) / s);
                 let (qx, qy) = (x - n.x, y - n.y);
-                let s = ((qx * dx + qy * dy) / (len * len)).clamp(0.0, 1.0);
-                let (ox, oy) = (qx - dx * s, qy - dy * s);
-                let d = ox.hypot(oy);
+                let u = ((qx * dx + qy * dy) * inv_len2).clamp(0.0, 1.0);
+                let (ox, oy) = (qx - dx * u, qy - dy * u);
                 // Growth starts every node at half a cell; the last twig is drawn finer than that.
-                let rr = ((n.r + (m.r - n.r) * s) * 1.12 - 0.22 * n.s.min(1.0)).max(0.30 * n.s.min(1.0)).max(0.12);
+                let rr0 = drawn_thickness(n.r + (m.r - n.r) * u, n.s);
                 // Stems thicken at a joint; limbs that swing were already drawn in there by growth.
-                let at_joint = n.inner.flex + (m.inner.flex - n.inner.flex) * s;
-                let rr = if n.air { rr * (1.0 + 0.40 * at_joint * t.stiff) } else { rr };
-                let rr = if walks { rr * outline(b, n, m, s, (ox, oy, d)) } else { rr };
+                let at_joint = n.inner.flex + (m.inner.flex - n.inner.flex) * u;
+                let rr0 = if n.air { rr0 * (1.0 + 0.40 * at_joint * t.stiff) } else { rr0 };
+                let d2 = ox * ox + oy * oy;
+                if !walks && d2 >= rr0 * rr0 * 1.0001 { continue; }
+                let d = ox.hypot(oy);
+                let rr = if walks { rr0 * outline(b, n, m, u, (ox, oy, d)) } else { rr0 };
                 let p = py * v.w + px;
                 // Rock holds its shape: tissue in a crack shows no wider than the crack.
                 if d >= rr || (hard[p] && d > 0.7) { continue; }
@@ -1425,19 +1585,12 @@ fn tissue(v: &View, g: &Ground, b: &Body, bi: usize, glow: &[f32], sun: &[f32], 
                 let side = (ox * -dy + oy * dx) / len;
                 let turn = (ox / rr) * SUN[0] + (oy / rr) * SUN[1] + (1.0 - e * e).max(0.0).sqrt() * SUN[2];
                 // Strands run the way the tissue carries.
-                let strand = 0.6 * noise(bi as u64 ^ 0x5A, side * 2.6 + 40.0, (x * dx + y * dy) / len * 0.22) + 0.4 * fbm(bi as u64 ^ 0x5B, x / 1.1, y / 1.1);
-                let f = (n.flux / peak).sqrt();
-                // Colour is what the tissue is for: stored water pales it, matter-eaters carry no green, light-eaters some.
-                let wood = lerp(lerp([84., 72., 64.], [124., 102., 82.], t.stiff), [134., 136., 118.], t.hoard * t.hoard * 0.8);
-                let wood = lerp(wood, [138., 98., 122.], (t.taste - 0.55).max(0.0) * 1.8);
-                let wood = lerp(lerp(wood, pigment(t.form.hue), 0.22), b.tone, 0.38);
-                let rough = 0.5 * (1.0 - 0.75 * t.hoard);
-                let bark = lerp(wood, [150., 116., 84.], if n.air { 0.0 } else { 0.85 });
-                let skin = lerp(lerp([176., 88., 84.], [214., 164., 120.], t.reach), [116., 146., 84.], (0.6 - t.taste).max(0.0) * 1.6);
-                let skin = lerp(lerp(skin, pigment(t.form.hue), 0.55), b.tone, 0.15);
+                let own = Place { x, y, way: (dx, dy), long: len, side, below: oy, thick: rr }.at_rest(n, m, u, (ox, oy));
+                let strand = 0.6 * noise(bi as u64 ^ 0x5A, own.side * 2.6 + 40.0, own.along() * 0.22) + 0.4 * fbm(bi as u64 ^ 0x5B, own.x / 1.1, own.y / 1.1);
+                let f = f_flux;
                 // Soft tissue is thin enough to see the store and the main carrying line inside it.
-                let marks = b.walk.is_some();
-                let skin = if marks { hide(b, skin, (n.way + (m.way - n.way) * s) / b.s, side / rr, oy / rr, n.limb) } else { skin };
+                let marks = walks;
+                let skin = if marks { hide(b, skin_base, (n.way + (m.way - n.way) * u) / b.s, own.side / own.thick, own.below / own.thick, n.limb) } else { skin_base };
                 let fat = if marks { 0.4 } else { 1.0 } * (n.fat * n.s.sq() / (rr * rr)).min(1.0) * (0.85 - e).max(0.0) * 1.3;
                 let flesh = lerp(lerp(skin, [250., 214., 140.], fat), [120., 44., 52.], (0.28 - e).max(0.0) * f * 2.6);
                 let c = lerp(mul(bark, 0.97 - 0.5 * rough + rough * strand), flesh, soft);
@@ -1445,7 +1598,7 @@ fn tissue(v: &View, g: &Ground, b: &Body, bi: usize, glow: &[f32], sun: &[f32], 
                 let c = if n.air { c } else { lerp(c, [70., 56., 46.], 0.35) };
                 let round = 0.55 + 0.45 * (oy / rr * -0.8 + 0.2 + (1.0 - e * e).max(0.0).sqrt() * 0.5);
                 let c = shine(g, c, (if n.air { 0.26 } else { 0.66 } + 0.78 * l) * round.max(0.25) + soft * 0.12, if n.air { lit * turn.max(0.0) * 1.15 } else { 0.18 * turn.max(0.0) });
-                let c = if v.open { section(b, n, m, s, side / rr, rr, (n.way + (m.way - n.way) * s, x, y), (skin, f)) } else { c };
+                let c = if v.open { section(b, n, m, u, own.side / own.thick, rr, (n.way + (m.way - n.way) * u, own.x, own.y), (skin, f)) } else { c };
                 let c = if far && !v.open { mul(c, 0.52) } else { c };
                 top.insert(p, (order, c));
             } }
@@ -1466,30 +1619,30 @@ fn fringe(v: &View, g: &Ground, b: &Body, bi: usize, glow: &[f32], sun: &[f32], 
         let (l, lit) = (mean(glow, &q0), mean(sun, &q0));
         let leaf = n.air && b.t.taste < 0.62 && n.light > n.dead && n.light > 0.004;
         let (f, dry) = (b.t.form, thirst(b));
-        let wet = g.cell[at((n.x as usize).min(W - 1), (n.y as usize).min(H - 1))] == Cell::Water;
+        let grew = n.rest();
+        let wet = g.cell[at((grew.x as usize).min(W - 1), (grew.y as usize).min(H - 1))] == Cell::Water;
+        let floats = if leaf { crate::blade::floats(g, n, wet) } else { 0.0 };
+        let light_it_grew_in = mean(glow, &around(grew.x, grew.y));
         // Glassy ground and thirst arm a limb.
         let armed = !leaf && n.air && b.t.stiff >= 0.3 && n.r / n.s < 4.0 && f.cut * (0.4 + dry) * (0.6 + 1.5 * b.mix[0]) > 0.45;
         let armed = armed || (!leaf && n.air && b.walk.is_none() && b.guard > 0.2);
-        if !armed && ((leaf && n.r / n.s > 1.5) || (!leaf && b.t.stiff >= 0.3 && (n.air || n.r / n.s > 1.0))) { continue; }
+        if !armed && ((leaf && !crate::stand::bears_blades(b, n)) || (!leaf && b.t.stiff >= 0.3 && (n.air || n.r / n.s > 1.0))) { continue; }
         let tuft = f.tuft > 0.6;
-        if leaf && tuft && n.link.len() > 1 { continue; }
         // One wide surface or many small ones take the same light; thirst shrinks all of them.
-        let big = (0.55 + 2.6 * f.blade * f.blade) * (1.0 - 0.5 * dry) * if tuft { 1.5 } else { 1.0 };
-        let ls = n.s.powf(if n.s > 1.0 { 0.45 } else { 0.85 });
-        let more = (n.s / ls).max(1.0).powf(1.5);
-        let count = if leaf { (more * ((10.0 + n.fringe * 26.0) / big.max(0.5).powf(1.35)) * if wet { 0.5 } else { 1.0 }) as i64 + 1 + tuft as i64 * 4 } else if armed { 2 } else if b.t.stiff < 0.3 { 1 + (n.fringe * 2.0) as i64 } else { (h(7) < 0.45) as i64 };
+        let big = crate::blade::breadth(b);
+        let ls = crate::blade::growth_of_its_twig(n);
+        let count = if leaf { crate::blade::borne_by(b, n, wet) } else if armed { 2 } else if b.t.stiff < 0.3 { 1 + (n.fringe * 2.0) as i64 } else { (h(7) < 0.45) as i64 };
         for k in (behind as i64..count).step_by(2) {
             let sgn = if (k / 2) % 2 == 0 { 1.0 } else { -1.0 };
             let turn = sgn * (0.2 + if leaf { 2.1 * (0.35 + 0.65 * f.spread) } else { 1.25 } * h(k)) + if leaf { 0.0 } else { sgn * 0.6 };
             let (dx, dy) = (n.dir.0 * turn.cos() - n.dir.1 * turn.sin(), n.dir.0 * turn.sin() + n.dir.1 * turn.cos());
             // Water carries a blade up; in air a wide one hangs from its own weight.
-            let (dx, dy) = if leaf { let v = if wet { -1.1 } else { 0.35 * big * (0.7 - f.lift) }; let l = dx.hypot(dy + v).max(0.05); (dx / l, (dy + v) / l) } else { (dx, dy) };
+            let (dx, dy) = if leaf { crate::blade::hangs((dx, dy), 0.35 * big * (0.7 - f.lift), floats) } else { (dx, dy) };
             // A blade in dim light is broad and long, one in full light small and thick.
-            let long = if leaf { (1.5 + 2.6 * n.fringe) * (1.45 - 0.6 * l) * (0.7 + 0.5 * h(k + 20)) } else if armed { n.r + 0.9 + (2.2 * f.cut + 2.0 * b.guard) * h(k + 20) } else { n.r + (0.7 + 2.0 * n.fringe) * h(k + 20) };
-            let long = if leaf { long * ls } else if armed { n.r + (long - n.r) * ls } else { n.r + (long - n.r) * n.s.min(1.6) };
-            // Far reach draws a blade out narrow; a hoarder's blade is thick with store.
-            let long = if leaf { 0.62 * long * big * (0.75 + 0.75 * b.t.reach) * (1.1 - 0.35 * b.t.hoard) * if wet { 1.9 } else { 1.0 } } else { long };
-            let wide = if leaf { long * (0.40 - 0.12 * l) * (1.15 - 0.80 * b.t.reach + 0.45 * b.t.hoard) * if wet { 0.42 } else { 1.0 } } else { 0.2 * n.s.min(1.3) };
+            let blade = crate::blade::Blade::on(b, n, light_it_grew_in, wet, h(k + 20));
+            let long = if leaf { blade.long_cells } else if armed { n.r + 0.9 + (2.2 * f.cut + 2.0 * b.guard) * h(k + 20) } else { n.r + (0.7 + 2.0 * n.fringe) * h(k + 20) };
+            let long = if leaf { long } else if armed { n.r + (long - n.r) * ls } else { n.r + (long - n.r) * n.s.min(1.6) };
+            let wide = 0.2 * n.s.min(1.3);
             // Blades hang on short stalks all round the twig, so a crown fills instead of beading along it.
             let out = if leaf && !tuft { 3.4 * n.s * h(k + 80) / big.max(1.0) } else { 0.0 };
             let (bx, by) = (n.x - n.dir.0 * 2.0 * n.s * h(k + 40) + dx * out, n.y - n.dir.1 * 2.0 * n.s * h(k + 40) + dy * out);
@@ -1501,23 +1654,12 @@ fn fringe(v: &View, g: &Ground, b: &Body, bi: usize, glow: &[f32], sun: &[f32], 
                 if !(0.0..=1.0).contains(&t) { continue; }
                 let side = -x * dy + y * dx - sag * t * t * 4.0 * dx;
                 let w = if leaf {
-                    // Widest near the stalk or near the end, by the line's habit.
-                    let u = t.powf(0.55 + 1.3 * f.tip);
-                    let lobe = 0.5 + 0.5 * (t * (5.0 + 3.0 * long)).cos();
-                    wide * (4.0 * u * (1.0 - u)).powf(0.7) * (1.0 - 0.75 * (f.cut - 0.3).max(0.0) * lobe * (long / 4.0).min(1.4)).max(0.12)
+                    blade.half_wide_at(t)
                 } else if armed { 0.26 * (1.0 - t) + 0.06 } else { wide };
                 let p = py * v.w + px;
                 if side.abs() > w.max(0.17 * n.s.min(1.0)) || hard[p] { continue; }
                 o[p] = if leaf {
-                    let hue = pigment(f.hue);
-                    let c = lerp(mul(hue, 0.62), lerp(hue, [206., 200., 140.], 0.22), 0.7 * h(k + 60) + 0.3 * t);
-                    // The vein that feeds a blade shows once the blade is large enough to need one.
-                    let c = if long > 3.0 && side.abs() < 0.22 { lerp(c, [214., 204., 160.], 0.35) } else { c };
-                    let c = lerp(c, b.tone, 0.14);
-                    let lf = g.land.leaf();
-                    let c = lerp(c, [c[0] * lf[0], c[1] * lf[1], c[2] * lf[2]], 0.6);
-                    let c = lerp(c, [112., 134., 122.], 0.6 * b.t.hoard * b.t.hoard * 0.75);
-                    let c = lerp(c, [138., 78., 76.], (b.t.taste - 0.35).max(0.0) * 1.7);
+                    let c = crate::miniature::leaf_ink(g, &crate::blade::Leafage::of(b), t, blade.has_its_vein_at(side), h(k + 60));
                     // Each blade faces its own way; one held against the sun lets some through.
                     let face = 0.35 + 0.65 * h(k + 90) + if side * dx < 0.0 { 0.12 } else { -0.12 };
                     let back = if behind { 0.55 } else { 1.0 };
@@ -1528,43 +1670,61 @@ fn fringe(v: &View, g: &Ground, b: &Body, bi: usize, glow: &[f32], sun: &[f32], 
     }
 }
 
-/// PNG with stored (uncompressed) deflate blocks: std only.
-pub fn png(px: &[[u8; 3]], w: usize, h: usize, s: usize) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((w * s * 3 + 1) * h * s);
-    for y in 0..h * s { raw.push(0); for x in 0..w * s { raw.extend_from_slice(&px[y / s * w + x / s]); } }
-    let mut z = vec![0x78, 1];
-    let n = raw.chunks(65535).count();
-    for (i, c) in raw.chunks(65535).enumerate() {
-        z.push((i + 1 == n) as u8);
-        z.extend((c.len() as u16).to_le_bytes());
-        z.extend((!(c.len() as u16)).to_le_bytes());
-        z.extend(c);
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for v in &raw { a = (a + *v as u32) % 65521; b = (b + a) % 65521; }
-    z.extend((b << 16 | a).to_be_bytes());
-    let table: Vec<u32> = (0..256u32).map(|n| (0..8).fold(n, |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 })).collect();
-    let mut out = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10];
-    let mut chunk = |t: &[u8], d: &[u8]| {
-        out.extend((d.len() as u32).to_be_bytes());
-        let mut v = t.to_vec();
-        v.extend(d);
-        let c = !v.iter().fold(!0u32, |c, b| table[((c ^ *b as u32) & 255) as usize] ^ (c >> 8));
-        out.extend(&v);
-        out.extend(c.to_be_bytes());
-    };
-    let mut hd = ((w * s) as u32).to_be_bytes().to_vec();
-    hd.extend(((h * s) as u32).to_be_bytes());
-    hd.extend([8, 2, 0, 0, 0]);
-    chunk(b"IHDR", &hd);
-    chunk(b"IDAT", &z);
-    chunk(b"IEND", &[]);
-    out
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Order { plants: Vec<usize>, fish: Vec<usize>, silt: usize, bodies: Vec<usize> }
+
+    fn order_in_a_wide_sea(look: impl Fn(&crate::sea::Sea, &crate::shoal::Shoals, Order)) {
+        use crate::sea_look::Stands;
+        const BODIES: usize = 12;
+        let (g, sea, life) = crate::shoal::tests::a_world_with_a_wide_sea();
+        let shoals = crate::shoal::Shoals::settle(g, sea, life, 1.0, false, |_| vec![]);
+        let (wind, leans) = (crate::wind::Wind::of(g, 0.0), crate::sea::Leans::default());
+        let under = crate::sea_look::Under { sea, shoals: &shoals, moment: crate::sea::Sway { wind: &wind, touch: &wind.touch, leans: &leans, sec: 0.0 } };
+        let mut order = Order { plants: vec![usize::MAX; sea.holders.len()], fish: vec![usize::MAX; shoals.each.len()], silt: usize::MAX, bodies: vec![] };
+        for (turn, what) in from_far_to_near(g, &(0..BODIES).collect::<Vec<_>>(), &under).into_iter().enumerate() { match what {
+            Drawn::InTheSea(Stands::Plant(n)) => order.plants[n] = turn,
+            Drawn::InTheSea(Stands::Fish(n)) => order.fish[n] = turn,
+            Drawn::InTheSea(Stands::Silt) => order.silt = turn,
+            Drawn::Body(bi) => order.bodies.push(bi),
+        } }
+        assert!(order.plants.iter().chain(&order.fish).chain([&order.silt]).all(|turn| *turn != usize::MAX), "something is never drawn");
+        assert_eq!(order.bodies, (0..BODIES).collect::<Vec<_>>(), "large bodies cover each other as they do on land");
+        look(sea, &shoals, order);
+    }
+
+    #[test]
+    fn most_fish_swim_with_plants_behind_them_and_plants_in_front() {
+        order_in_a_wide_sea(|sea, shoals, order| {
+            let free: Vec<usize> = (0..order.fish.len()).filter(|n| !shoals.in_rock(sea, &shoals.each[*n])).collect();
+            let in_the_open: Vec<usize> = sea.holders.iter().zip(&order.plants).filter(|(h, _)| h.host.is_none() && !h.in_rock).map(|(_, turn)| *turn).collect();
+            let between = free.iter().filter(|n| in_the_open.iter().any(|p| *p < order.fish[**n]) && in_the_open.iter().any(|p| *p > order.fish[**n])).count();
+            assert!(between * 10 > free.len() * 9, "{between} of {} fish", free.len());
+            for a in &free { for b in &free { assert!(shoals.each[*a].luck <= shoals.each[*b].luck || order.fish[*a] < order.fish[*b], "a hazier fish is drawn over a clearer one"); } }
+        });
+    }
+
+    #[test]
+    fn plants_stand_from_the_haze_to_the_eye_and_carry_what_grows_on_them() {
+        order_in_a_wide_sea(|sea, _, order| {
+            for (n, h) in sea.holders.iter().enumerate() {
+                if let Some((host, _)) = h.host { assert!(order.plants[n] > order.plants[host as usize], "what grows on a plant is hidden behind it"); continue; }
+                if !h.in_rock { assert_eq!(order.plants[n] > order.silt, h.near_the_eye, "silt lies between the back plants and the near ones"); }
+            }
+            let last_in_the_open = sea.holders.iter().zip(&order.plants).filter(|(h, _)| h.host.is_none() && !h.in_rock).map(|(_, turn)| *turn).max();
+            assert!(sea.holders.iter().zip(&order.plants).filter(|(h, _)| h.host.is_none() && h.in_rock).all(|(_, turn)| Some(*turn) > last_in_the_open), "a plant in rock is covered by one in the open");
+        });
+    }
+
+    #[test]
+    fn light_in_a_trunk_stays_behind_what_covers_the_trunk() {
+        let mut lit = [[200u8; 3]; 3];
+        keep_light_behind_what_covers_it(&mut lit, &[[100; 3]; 3], &[0.0, 0.5, 1.0]);
+        assert_eq!(lit, [[200; 3], [150; 3], [100; 3]]);
+    }
 
     #[test]
     fn what_stands_behind_runs_on_to_every_edge() {
@@ -1577,9 +1737,268 @@ mod tests {
     #[test]
     fn crystal_and_ice_leave_no_copy_of_themselves_on_the_wall_behind() {
         let crystal = |g: &Ground, i: usize| g.solid(i) && matches!(g.matter(i).made, Made::Crystal | Made::Frozen);
-        let g = (1..40).map(|seed| Ground::make(seed, &crate::law::Rates::default(), crate::land::Land::born(seed), &crate::history::Canvas::make(seed))).find(|g| (0..N).filter(|i| crystal(g, *i) && g.under[*i - 9]).count() > 400).expect("a cave with crystals or ice");
-        let copies = |look: &dyn Fn(f32, f32) -> (f32, f32)| (0..N).filter(|i| g.open(*i)).filter(|i| { let (x, y) = look((i % W) as f32 + 0.5, (i / W) as f32 + 0.5); crystal(&g, at((x as usize).min(W - 1), (y as usize).min(H - 1))) }).count();
+        let g = (1..40).map(crate::tests::plain_ground).find(|g| (0..N).filter(|i| crystal(g, *i) && g.under[*i - 9]).count() > 400).expect("a cave with crystals or ice");
+        let copies = |look: &dyn Fn(f32, f32) -> (f32, f32)| (0..N).filter(|i| g.open(*i)).filter(|i| { let (x, y) = look((i % W) as f32 + 0.5, (i / W) as f32 + 0.5); crystal(g, at((x as usize).min(W - 1), (y as usize).min(H - 1))) }).count();
         assert!(copies(&|x, y| (aside(x, 7.0, W), aside(y, -3.0, H))) > 100);
-        assert_eq!(copies(&|x, y| seen_aside(&g, (x, y), (7.0, -3.0))), 0);
+        assert_eq!(copies(&|x, y| seen_aside(g, (x, y), (7.0, -3.0))), 0);
+    }
+
+    const PART_OF_A_CELL_AND_SEVERAL_CELLS: [(f32, f32); 2] = [(0.25, 0.25), (7.0, -5.0)];
+    const EYE: usize = 200;
+
+    fn carried(b: &Body, by: (f32, f32)) -> Body { posed(b, |(x, y)| (x + by.0, y + by.1), |d| d) }
+
+    fn turned_over_about(b: &Body, x0: f32) -> Body { posed(b, |(x, y)| (2.0 * x0 - x, y), |(x, y)| (-x, y)) }
+
+    fn upside_down_about(b: &Body, (x0, y0): (f32, f32)) -> Body { posed(b, |(x, y)| (2.0 * x0 - x, 2.0 * y0 - y), |(x, y)| (-x, -y)) }
+
+    fn posed(b: &Body, place: impl Fn((f32, f32)) -> (f32, f32), way: impl Fn((f32, f32)) -> (f32, f32)) -> Body {
+        let mut now = b.clone();
+        for n in &mut now.n { ((n.x, n.y), n.dir, n.up) = (place((n.x, n.y)), way(n.dir), way(n.up)); }
+        now.keep_the_rest_of(b);
+        now
+    }
+
+    fn eye_on((x, y): (f32, f32), open: bool) -> View { let half = 0.5 * EYE as f32 / S as f32; View { x: x - half, y: y - half, z: S as f32, w: EYE, h: EYE, open } }
+
+    fn worlds() -> impl Iterator<Item = &'static crate::flow::tests::Joined> { [3, 5, 2, 1].into_iter().map(crate::flow::tests::world) }
+
+    fn far_from_the_edges(b: &Body) -> bool { b.n.iter().filter(|n| n.alive).all(|n| n.x > 60.0 && n.x < W as f32 - 60.0 && n.y > 60.0 && n.y < H as f32 - 60.0) }
+
+    fn plant() -> (&'static Ground, &'static Body) {
+        worlds().flat_map(|w| w.1.bodies.iter().map(move |b| (&w.0, b)))
+            .filter(|(_, b)| b.alive && b.walk.is_none() && b.t.stiff > 0.5 && far_from_the_edges(b))
+            .max_by_key(|(_, b)| b.n.iter().filter(|n| crate::stand::bears_blades(b, n)).count()).expect("a stiff plant with leaves")
+    }
+
+    fn walker() -> (&'static Ground, &'static Life, usize) {
+        worlds().flat_map(|w| w.1.bodies.iter().enumerate().map(move |(i, b)| (&w.0, &w.1, i, b)))
+            .filter(|(_, _, _, b)| b.alive && b.walk.is_some() && far_from_the_edges(b))
+            .max_by(|a, b| a.3.s.total_cmp(&b.3.s)).map(|(g, life, i, _)| (g, life, i)).expect("a walker")
+    }
+
+    fn fed_at_its_hub(b: &Body) -> Body { let mut b = b.clone(); b.n[b.hub as usize].dead = 1.0; b }
+
+    fn middle(b: &Body) -> (f32, f32) { let h = b.n.iter().filter(|n| n.alive && n.air).max_by(|a, b| a.fringe.total_cmp(&b.fringe)).expect("a part in the open"); (h.x.round(), h.y.round()) }
+
+    fn all_one(v: f32) -> Vec<f32> { vec![v; N] }
+
+    fn drawn(v: &View, g: &Ground, b: &Body) -> Vec<C> {
+        let mut o = vec![[0.0f32; 3]; v.w * v.h];
+        tissue(v, g, b, 7, &all_one(0.8), &all_one(0.5), &vec![false; v.w * v.h], &mut o);
+        o
+    }
+
+    fn leaves_cover(v: &View, g: &Ground, b: &Body, glow: &[f32]) -> Vec<C> {
+        let mut o = vec![[0.0f32; 3]; v.w * v.h];
+        for behind in [true, false] { fringe(v, g, b, 7, glow, &all_one(0.5), &vec![false; v.w * v.h], &mut o, behind); }
+        o.iter().map(|c| if *c == [0.0; 3] { [0.0; 3] } else { [255.0; 3] }).collect()
+    }
+
+    fn share_that_changed(was: &[C], is: impl Iterator<Item = C>) -> f32 {
+        const LEAST_SEEN: f32 = 4.0;
+        let (mut painted, mut changed) = (0, 0);
+        for (a, b) in was.iter().zip(is) {
+            painted += (*a != [0.0; 3] || b != [0.0; 3]) as u32;
+            changed += a.iter().zip(&b).any(|(p, q)| (p - q).abs() > LEAST_SEEN) as u32;
+        }
+        assert!(painted > 200, "only {painted} dots to judge by");
+        let share = changed as f32 / painted as f32;
+        println!("{:.2}% of {painted} dots changed", 100.0 * share);
+        share
+    }
+
+    const CHANGED_BY_ROUNDING: f32 = 0.015;
+
+    #[test]
+    fn a_body_that_stands_where_it_grew_is_drawn_as_it_was() {
+        let (g, b) = plant();
+        let v = eye_on(middle(b), false);
+        assert!(drawn(&v, g, b) == drawn(&v, g, &carried(b, (0.0, 0.0))));
+    }
+
+    #[test]
+    fn swaying_keeps_the_place_where_every_part_grew() {
+        let (g, life, _, _) = crate::flow::tests::world(3);
+        let blown = life.sway(g, 0.4);
+        let mut moved = 0;
+        for (was, is) in life.bodies.iter().zip(&blown.bodies).filter(|(b, _)| b.alive) { for (a, b) in was.n.iter().zip(&is.n) {
+            let rest = b.rest();
+            assert_eq!((rest.x, rest.y, rest.r), (a.x, a.y, a.r));
+            moved += ((a.x, a.y) != (b.x, b.y)) as u32;
+        } }
+        assert!(moved > 100, "{moved}");
+    }
+
+    #[test]
+    fn bark_goes_with_its_limb() {
+        let (g, b) = plant();
+        let v = eye_on(middle(b), false);
+        let was = drawn(&v, g, b);
+        for by in PART_OF_A_CELL_AND_SEVERAL_CELLS {
+            let is = drawn(&View { x: v.x + by.0, y: v.y + by.1, ..v }, g, &carried(b, by));
+            assert!(share_that_changed(&was, is.into_iter()) < CHANGED_BY_ROUNDING, "{by:?}");
+        }
+    }
+
+    #[test]
+    fn leaves_keep_their_size_when_they_sway_through_light_and_shade() {
+        let (g, b) = plant();
+        let v = eye_on(middle(b), false);
+        let striped: Vec<f32> = (0..N).map(|i| (i % W % 2) as f32).collect();
+        let was = leaves_cover(&v, g, b, &striped);
+        for by in PART_OF_A_CELL_AND_SEVERAL_CELLS {
+            let is = leaves_cover(&View { x: v.x + by.0, y: v.y + by.1, ..v }, g, &carried(b, by), &striped);
+            assert!(share_that_changed(&was, is.into_iter()) < CHANGED_BY_ROUNDING, "{by:?}");
+        }
+    }
+
+    #[test]
+    fn leaves_keep_their_number_and_shape_from_the_air_or_water_they_grew_in() {
+        const FROM_WET_TO_DRY_CELLS: [(f32, f32); 2] = [(0.5, 0.0), (7.0, -4.0)];
+        let (g, b) = plant();
+        let v = eye_on(middle(b), false);
+        let mut g = g.clone();
+        for i in 0..N { g.cell[i] = if (i % W + i / W) % 2 == 0 { Cell::Air } else { Cell::Water }; }
+        let was = leaves_cover(&v, &g, b, &all_one(0.8));
+        for by in FROM_WET_TO_DRY_CELLS {
+            let is = leaves_cover(&View { x: v.x + by.0, y: v.y + by.1, ..v }, &g, &carried(b, by), &all_one(0.8));
+            assert!(share_that_changed(&was, is.into_iter()) < CHANGED_BY_ROUNDING, "{by:?}");
+        }
+    }
+
+    fn sea_below(g: &Ground, surface: usize) -> Ground { let mut g = g.clone(); for i in 0..N { g.cell[i] = if i / W < surface { Cell::Air } else { Cell::Water }; } g }
+
+    #[test]
+    fn leaves_hang_in_air_and_float_in_water_wherever_they_grew() {
+        const SURFACE: usize = H / 2;
+        let (g, b) = plant();
+        let g = sea_below(g, SURFACE);
+        let twig = &b.n[(0..b.n.len()).find(|i| crate::stand::bears_blades(b, &b.n[*i])).expect("a leafy twig")];
+        let at_height = |up: f32| { let mut n = twig.clone(); n.y = SURFACE as f32 - up; n };
+        for (grew, now, floats) in [(-20.0, 20.0, 0.0), (20.0, -20.0, 1.0), (-20.0, -9.0, 1.0), (20.0, 9.0, 0.0)] {
+            let mut n = at_height(now);
+            n.grew = Some(at_height(grew).rest());
+            assert_eq!(crate::blade::floats(&g, &n, grew < 0.0), floats, "grew {grew} cells above the water, now {now}");
+        }
+    }
+
+    #[test]
+    fn a_leaf_that_passes_the_surface_turns_little_by_little() {
+        const SURFACE: usize = H / 2;
+        const STEP_CELLS: f32 = 0.25;
+        const MOST_TURN_IN_A_STEP: f32 = 0.35;
+        let (g, b) = plant();
+        let g = sea_below(g, SURFACE);
+        let twig = &b.n[(0..b.n.len()).find(|i| crate::stand::bears_blades(b, &b.n[*i])).expect("a leafy twig")];
+        for grew in [-20.0, 20.0] { for way in [(1.0, 0.0), (0.3, 0.95), (-0.6, -0.8), (0.05, 0.99)] {
+            let hang = |up: f32| {
+                let mut n = twig.clone();
+                n.y = SURFACE as f32 - grew;
+                n.grew = Some(n.rest());
+                n.y = SURFACE as f32 - up;
+                crate::blade::hangs(way, 0.4, crate::blade::floats(&g, &n, grew < 0.0))
+            };
+            let ways: Vec<(f32, f32)> = (-40..=40).map(|k| hang(k as f32 * STEP_CELLS)).collect();
+            let turns = ways.windows(2).map(|p| (p[0].0 * p[1].1 - p[0].1 * p[1].0).atan2(p[0].0 * p[1].0 + p[0].1 * p[1].1).abs());
+            let most = turns.fold(0.0, f32::max);
+            assert!(most > 0.0 && most < MOST_TURN_IN_A_STEP, "way {way:?}, grew {grew}: {most} radians in a quarter of a cell");
+        } }
+    }
+
+    #[test]
+    fn a_twig_swollen_by_the_beat_keeps_its_leaves() {
+        let mut b = plant().1.clone();
+        let twigs: Vec<usize> = (0..b.n.len()).filter(|i| crate::stand::bears_blades(&b, &b.n[*i])).collect();
+        for i in &twigs { b.n[*i].r = 1.45 * b.n[*i].s; }
+        let mut swollen = b.clone();
+        for n in &mut swollen.n { n.r *= 1.1; }
+        swollen.keep_the_rest_of(&b);
+        assert!(!twigs.is_empty() && twigs.iter().all(|i| crate::stand::bears_blades(&swollen, &swollen.n[*i])));
+    }
+
+    #[test]
+    fn rim_and_spots_go_with_their_cap() {
+        let (g, b) = plant();
+        let (mut g, mut b) = (g.clone(), b.clone());
+        g.cell.fill(Cell::Air);
+        b.t.taste = 0.8;
+        (b.t.form.tip, b.t.form.cut, b.t.form.beat, b.t.form.lift, b.t.form.tuft) = (0.5, 0.3, 0.2, 0.6, 0.6);
+        let seen = |b: &Body, by: (f32, f32)| {
+            let mut o = vec![[0.0f32; 3]; PW * PH];
+            caps(&g, &Life { bodies: vec![b.clone()], tick: 0, lay: Default::default(), wind: 0.0, shut: vec![] }, 0, &all_one(0.8), &all_one(0.5), &mut o);
+            let (x, y) = middle(b);
+            let (x0, y0) = (((x - 25.0 + by.0) * S as f32) as usize, ((y - 25.0 + by.1) * S as f32) as usize);
+            (0..EYE * EYE).map(|p| o[(y0 + p / EYE) * PW + x0 + p % EYE]).collect::<Vec<C>>()
+        };
+        let was = seen(&b, (0.0, 0.0));
+        for by in PART_OF_A_CELL_AND_SEVERAL_CELLS {
+            let (now, (x, y)) = (carried(&b, by), middle(&b));
+            let rounded = middle(&now);
+            let is = seen(&now, (x + by.0 - rounded.0, y + by.1 - rounded.1));
+            assert!(share_that_changed(&was, is.into_iter()) < CHANGED_BY_ROUNDING, "{by:?}");
+        }
+    }
+
+    fn mirrored(o: &[C], wide: usize) -> impl Iterator<Item = C> + '_ { (0..o.len()).map(move |p| o[p / wide * wide + wide - 1 - p % wide]) }
+
+    fn without_organs(b: &Body) -> Body { let mut b = b.clone(); for n in &mut b.n { n.inner.organ = [0.0; 4]; } b }
+
+    #[test]
+    fn marks_on_a_back_stay_on_the_back_when_a_walker_turns_round() {
+        let (g, life, i) = walker();
+        let b = without_organs(&life.bodies[i]);
+        let at = middle(&b);
+        let v = eye_on(at, true);
+        let (was, is) = (drawn(&v, g, &b), drawn(&v, g, &turned_over_about(&b, at.0)));
+        assert!(share_that_changed(&was, mirrored(&is, EYE)) < CHANGED_BY_ROUNDING);
+    }
+
+    #[test]
+    fn a_pale_belly_rolls_over_with_its_walker() {
+        let (g, life, i) = walker();
+        let b = without_organs(&life.bodies[i]);
+        let at = middle(&b);
+        let v = eye_on(at, true);
+        let (was, is) = (drawn(&v, g, &b), drawn(&v, g, &upside_down_about(&b, at)));
+        assert!(share_that_changed(&was, is.into_iter().rev()) < CHANGED_BY_ROUNDING);
+    }
+
+    #[test]
+    fn organs_turn_round_with_their_walker() {
+        let (_, life, i) = walker();
+        let mut b = life.bodies[i].clone();
+        for n in &mut b.n { n.inner.organ = [0.0, 2.0, 0.0, 0.0]; }
+        let at = middle(&b);
+        let v = eye_on(at, true);
+        let cover = |b: &Body| {
+            let mut o = vec![[0.0f32; 3]; EYE * EYE];
+            organs(&v, b, &all_one(0.8), 1.0, &vec![false; EYE * EYE], &mut o);
+            o.iter().map(|c| if *c == [0.0; 3] { [0.0; 3] } else { [255.0; 3] }).collect::<Vec<C>>()
+        };
+        let (was, is) = (cover(&b), cover(&turned_over_about(&b, at.0)));
+        assert!(share_that_changed(&was, mirrored(&is, EYE)) < CHANGED_BY_ROUNDING);
+    }
+
+    #[test]
+    fn veins_turn_round_with_their_walker() {
+        let (g, life, i) = walker();
+        let mut g = g.clone();
+        (g.net, g.small.foliage) = Default::default();
+        let b = &fed_at_its_hub(&life.bodies[i]);
+        let alone = |b: &Body| Life { bodies: vec![b.clone()], tick: 0, lay: Default::default(), wind: 0.0, shut: vec![] };
+        let flow = crate::flow::Flow::of(&g, &alone(b), &[]);
+        let runs = crate::flow::tests::runs_drawn_forwards_and_backwards(&flow, 0);
+        assert!(runs.iter().all(|many| *many > 0), "{runs:?} runs drawn forwards and backwards");
+        let at = middle(b);
+        let seen = |b: &Body| {
+            const PAPER: [u8; 3] = [120; 3];
+            let mut px = vec![PAPER; W * OUT * H * OUT];
+            crate::miniature::meals(&g, &flow, &alone(b), 0.3, &mut px);
+            let (x0, y0) = (at.0 as usize * OUT - EYE / 2, at.1 as usize * OUT - EYE / 2);
+            (0..EYE * EYE).map(|p| px[(y0 + p / EYE) * W * OUT + x0 + p % EYE]).map(|c| if c == PAPER { [0.0; 3] } else { c.map(f32::from) }).collect::<Vec<C>>()
+        };
+        let (was, is) = (seen(b), seen(&turned_over_about(b, at.0)));
+        assert!(share_that_changed(&was, mirrored(&is, EYE)) < CHANGED_BY_ROUNDING);
     }
 }

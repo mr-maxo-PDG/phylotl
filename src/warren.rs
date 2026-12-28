@@ -2,7 +2,7 @@ use crate::den::{hollow_out, Digger};
 use crate::history::{Canvas, Made, Matter, CH, CW};
 use crate::law::Powers;
 use crate::rng::{fbm, noise, Rng};
-use crate::traffic::{cell, node, settle, smoothed, Hub, Ways, GN};
+use crate::traffic::{cell, node, settle_with_cache, smoothed, Hub, Ways, GN};
 
 const SHARE_OF_KINDS_THAT_BUILD_WARRENS: f32 = 0.8;
 const FEWEST_ROOMS: f32 = 6.0;
@@ -63,29 +63,31 @@ fn toil(who: &Digger, m: &Matter) -> f32 { (-TOIL_BY_HARDNESS * (m.hard - who.di
 
 fn gives_way(who: &Digger, m: &Matter) -> bool { m.made != Made::Root || who.eats_wood }
 
-fn ease(c: &Canvas, tops: &[usize], who: &Digger, how: &Builder, bark: Option<&[f32]>, salt: u64) -> Vec<f32> {
-    (0..GN).map(|n| {
-        let i = cell(n);
-        let (x, y) = (i % CW, i / CW);
-        if y < tops[x] { return 0.0; }
-        let Some(m) = c.of(i) else { return if y >= c.level { 0.0 } else if beside_solid(c, i) { EASE_OF_AN_OPEN_WAY } else { EASE_OF_OPEN_AIR } };
-        if !gives_way(who, m) { return 0.0; }
-        let toil = if m.made == Made::Root { EASE_OF_WOOD_TO_ITS_EATERS } else { toil(who, m) };
-        let uneven = (0.35 + 1.3 * fbm(c.seed ^ salt, x as f32 / 38.0, y as f32 / 38.0)).powf(2.0 * how.winds);
-        toil * uneven * (1.0 + bark.map_or(0.0, |b| 0.35 * who.clings * b[i]))
-    }).collect()
+fn ease_at(c: &Canvas, tops: &[usize], who: &Digger, how: &Builder, bark: Option<&[f32]>, salt: u64, n: usize) -> f32 {
+    let i = cell(n);
+    let (x, y) = (i % CW, i / CW);
+    if y < tops[x] { return 0.0; }
+    let Some(m) = c.of(i) else { return if y >= c.level { 0.0 } else if beside_solid(c, i) { EASE_OF_AN_OPEN_WAY } else { EASE_OF_OPEN_AIR } };
+    if !gives_way(who, m) { return 0.0; }
+    let toil = if m.made == Made::Root { EASE_OF_WOOD_TO_ITS_EATERS } else { toil(who, m) };
+    let uneven = (0.35 + 1.3 * fbm(c.seed ^ salt, x as f32 / 38.0, y as f32 / 38.0)).powf(2.0 * how.winds);
+    toil * uneven * (1.0 + bark.map_or(0.0, |b| 0.35 * who.clings * b[i]))
 }
 
-fn choose_rooms(c: &Canvas, tops: &[usize], how: &Builder, middle: f32, ease: &[f32], rng: &mut Rng) -> Vec<Room> {
+fn choose_rooms(c: &Canvas, tops: &[usize], how: &Builder, middle: f32, k: &mut [f32], init: &impl Fn(usize) -> f32, rng: &mut Rng) -> Vec<Room> {
+    let mut get = |n: usize| {
+        if k[n] < 0.0 { k[n] = init(n); }
+        k[n]
+    };
     let across = |rng: &mut Rng| (middle + how.wide_cells * (rng.unit() - 0.5)).clamp(12.0, CW as f32 - 12.0);
     let mut rooms = vec![];
-    for k in 0..how.rooms {
-        let storey = (k % how.storeys + 1) as f32 / how.storeys as f32;
+    for storey_i in 0..how.rooms {
+        let storey = (storey_i % how.storeys + 1) as f32 / how.storeys as f32;
         let found = (0..DRAWS_FOR_A_ROOM).find_map(|_| {
             let x = across(rng);
             let y = tops[x as usize] as f32 + how.deep_cells * storey * rng.range(0.92, 1.08) + 6.0;
             let n = node(x, y);
-            (y < CH as f32 - 12.0 && c.mat[cell(n)] != 0 && ease[n] > 0.02).then_some(n)
+            (y < CH as f32 - 12.0 && c.mat[cell(n)] != 0 && get(n) > 0.02).then_some(n)
         });
         rooms.extend(found.map(|at| Room { at, dug: true }));
     }
@@ -94,7 +96,7 @@ fn choose_rooms(c: &Canvas, tops: &[usize], how: &Builder, middle: f32, ease: &[
             let x = across(rng);
             let y = tops[x as usize] as f32 + how.deep_cells * rng.range(0.3, 1.4);
             let n = node(x, y);
-            (y < CH as f32 - 12.0 && c.mat[cell(n)] == 0 && ease[n] == EASE_OF_AN_OPEN_WAY).then_some(n)
+            (y < CH as f32 - 12.0 && c.mat[cell(n)] == 0 && get(n) == EASE_OF_AN_OPEN_WAY).then_some(n)
         });
         rooms.extend(found.map(|at| Room { at, dug: false }));
     }
@@ -103,12 +105,14 @@ fn choose_rooms(c: &Canvas, tops: &[usize], how: &Builder, middle: f32, ease: &[
 
 pub fn build(c: &mut Canvas, who: &Digger, how: &Builder, middle: f32, bark: Option<&[f32]>, most_cells: f32, rng: &mut Rng) -> f32 {
     let tops = c.ground_tops();
-    let mut k = ease(c, &tops, who, how, bark, rng.unit().to_bits() as u64);
-    let rooms = choose_rooms(c, &tops, how, middle, &k, rng);
+    let salt = rng.unit().to_bits() as u64;
+    let mut k = vec![-1.0f32; GN];
+    let init = |n: usize| ease_at(c, &tops, who, how, bark, salt, n);
+    let rooms = choose_rooms(c, &tops, how, middle, &mut k, &init, rng);
     if rooms.len() < 3 { return 0.0; }
     let sites: Vec<usize> = rooms.iter().map(|r| r.at).collect();
     let hubs: Vec<Hub> = (0..how.hubs).map(|h| Hub { at: sites[h * sites.len() / how.hubs], weight: 1.0 }).collect();
-    let used = settle(&mut k, &how.dear, &sites, &hubs, how.gathers);
+    let used = settle_with_cache(&mut k, &how.dear, &sites, &hubs, how.gathers, init);
     let places = smoothed(&used, PULLS_TO_SMOOTH, &[], |x, y| c.of(y as usize * CW + x as usize).is_none_or(|m| gives_way(who, m)));
     let most = used.values().copied().fold(1.0, f32::max);
     let mut busiest_first: Vec<(&(usize, usize), &f32)> = used.iter().collect();
@@ -157,7 +161,7 @@ mod tests {
     use super::*;
 
     fn dug_in(hard: f32, how: &Builder) -> (Canvas, f32) {
-        let mut c = Canvas::make(521);
+        let mut c = crate::tests::plain_canvas(521).clone();
         let one = c.add_kind(Made::Settled, [120.0; 3], hard);
         c.level = CH;
         for i in 0..CW * CH { c.mat[i] = if i / CW < 150 { 0 } else { one }; }

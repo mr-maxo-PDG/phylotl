@@ -4,7 +4,8 @@ use crate::lattice::{branch, Fed, Lattice};
 use crate::law::{adapt, Powers};
 use crate::rng::{fbm, hash, noise, Rng};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 pub const CW: usize = 1440;
 pub const CH: usize = 840;
@@ -104,6 +105,7 @@ impl Matter {
 pub enum Act { Settle, Blow, Melt, Cut, Dissolve, Rise, Fold, Break, Grow, Wear, Freeze, Gas, Crystal, Flood }
 pub const ACTS: [Act; 14] = [Act::Settle, Act::Blow, Act::Melt, Act::Cut, Act::Dissolve, Act::Rise, Act::Fold, Act::Break, Act::Grow, Act::Wear, Act::Freeze, Act::Gas, Act::Crystal, Act::Flood];
 
+#[cfg_attr(test, derive(Clone))]
 pub struct Canvas {
     pub seed: u64,
     /// 0 is open, else one more than the place in `kinds`.
@@ -121,7 +123,10 @@ pub struct Canvas {
     pub wall: Vec<u8>,
     pub unrest: Vec<f32>,
     pub foliage: Vec<crate::small::Foliage>,
+    pub limbs: Vec<crate::root::Limb>,
     stirred: Vec<f32>,
+    was_open: Vec<bool>,
+    changed_in: Vec<u8>,
     /// What the source is giving now; it wanders, so neighbours in a pile are kin.
     vein: [f32; 9],
 }
@@ -166,6 +171,19 @@ struct Spare { halls: usize, nooks: usize }
 #[derive(Clone, Copy)]
 struct Space { x: f32, y: f32, rx: f32, ry: f32 }
 
+const LEAST_ROOF_OVER_WHAT_IS_EATEN_CELLS: usize = 9;
+
+struct Met { eaten: bool, soonest: u64, holds_sideways: f32, holds_up_and_down: f32 }
+
+#[derive(Default)]
+struct PlaceHasher(u64);
+
+impl Hasher for PlaceHasher {
+    fn finish(&self) -> u64 { self.0 ^ self.0 >> 32 }
+    fn write(&mut self, bytes: &[u8]) { for b in bytes { self.write_usize(*b as usize); } }
+    fn write_usize(&mut self, place: usize) { self.0 = (self.0 ^ place as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15); }
+}
+
 struct Front { wide_over_high: f32, floor: f32, lobe_cells: f32, wait_in_the_open: f32 }
 
 impl Canvas {
@@ -174,7 +192,7 @@ impl Canvas {
         let zoom = FARTHEST_ZOOM * (NEAREST_ZOOM / FARTHEST_ZOOM).powf(rng.unit().powf(LEAN_TOWARD_FAR_VIEWS));
         let common = [1.0, 0.8, 0.9, 0.9, 0.6, 0.5, 0.35, 0.35, 0.3];
         let supply = common.map(|a| a * (0.02 + rng.unit().cube()));
-        let mut g = Canvas { seed, mat: vec![0; CN], lay: vec![0.0; CN], along: vec![0.0; CN], kinds: vec![], story: vec![], level: CH, zoom, supply, wall: vec![0; CN], unrest: vec![0.0; CW], foliage: vec![], stirred: vec![0.0; CW], vein: [1.0; 9] };
+        let mut g = Canvas { seed, mat: vec![0; CN], lay: vec![0.0; CN], along: vec![0.0; CN], kinds: vec![], story: vec![], level: CH, zoom, supply, wall: vec![0; CN], unrest: vec![0.0; CW], foliage: vec![], was_open: vec![true; CN], changed_in: vec![0; CN], limbs: vec![], stirred: vec![0.0; CW], vein: [1.0; 9] };
         let deep: Vec<u8> = (0..3 + (rng.unit() * 5.0) as usize).map(|_| g.kind(&mut rng, Made::Deep, 0.0, 1.0)).collect();
         let (floor, knead, band) = (CH as f32 * rng.range(0.36, 0.70), rng.range(20.0, 110.0), rng.range(16.0, 70.0) * zoom.max(0.6));
         for x in 0..CW {
@@ -218,6 +236,7 @@ impl Canvas {
             g.story.push((Act::Crystal, f));
             g.crystal(f, true, &mut rng);
         }
+        g.date_what_changed();
         g
     }
 
@@ -233,6 +252,7 @@ impl Canvas {
         self.drop_loose();
         self.slide_loose_ground();
         self.remember_walls();
+        self.date_what_changed();
     }
 
     fn remember_walls(&mut self) {
@@ -285,6 +305,21 @@ impl Canvas {
         for (u, moved) in self.unrest.iter_mut().zip(&self.stirred) { *u = adapt(*u, if pushed { moved / BEND_OF_A_RESTLESS_AGE } else { 0.0 }, 1.0, 1.0, QUIETS_EACH_AGE); }
         if let Some(b) = before { self.load(&b); }
         if matches!(act, Act::Fold | Act::Break | Act::Rise | Act::Melt | Act::Cut) { self.slump(rng); }
+        self.date_what_changed();
+    }
+
+    fn date_what_changed(&mut self) {
+        let now = self.story.len() as u8;
+        for i in 0..CN {
+            let open = self.mat[i] == 0;
+            if open != self.was_open[i] { (self.was_open[i], self.changed_in[i]) = (open, now); }
+        }
+    }
+
+    /// Each age lasts as long as it is strong, and counts from the one that last opened or closed the place.
+    pub fn time_as_it_is(&self, i: usize) -> f32 {
+        let last = if (self.mat[i] == 0) == self.was_open[i] { self.changed_in[i] as usize } else { self.story.len() };
+        self.story[last.saturating_sub(1).min(self.story.len() - 1)..].iter().map(|(_, force)| force).sum()
     }
 
     /// What was laid presses down what it lies on, most under the thickest of it.
@@ -477,26 +512,47 @@ impl Canvas {
         }
     }
 
+    fn way_on_to_the_nearest_end(k: &[f32], from: &[usize], ends: &[bool], up: f32) -> Vec<u32> {
+        const DEAREST_STEP: usize = 1 << 13;
+        let (mut far, mut next) = (vec![u32::MAX; RN], vec![u32::MAX; RN]);
+        let mut waiting: Vec<Vec<u32>> = vec![vec![]; DEAREST_STEP];
+        let mut still_waiting = 0usize;
+        for i in 0..RN { if ends[i] { far[i] = 0; waiting[0].push(i as u32); still_waiting += 1; } }
+        let mut sought = vec![false; RN];
+        let mut not_reached = 0usize;
+        for i in from { if !sought[*i] { sought[*i] = true; not_reached += 1; } }
+        let sides = [(-1i64, 0i64, 1.0f32), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.41), (1, -1, 1.41), (-1, 1, 1.41), (1, 1, 1.41)];
+        // The search walks back from the end, so a step down here is a step up for what flows.
+        let steps = sides.map(|(dx, dy, l)| (dx, dy, l * (1.0 + up * -(dy as f32)).max(0.15) * 64.0));
+        let mut d = 0u32;
+        while still_waiting > 0 && not_reached > 0 {
+            let mut here = std::mem::take(&mut waiting[d as usize % DEAREST_STEP]);
+            still_waiting -= here.len();
+            here.sort_unstable();
+            for i in here.drain(..).map(|i| i as usize) {
+                if d > far[i] { continue; }
+                if sought[i] { sought[i] = false; not_reached -= 1; }
+                let (x, y) = (i % RW, i / RW);
+                for (dx, dy, step) in steps {
+                    let (a, b) = (x as i64 + dx, y as i64 + dy);
+                    if a < 1 || b < 1 || a >= RW as i64 - 1 || b >= RH as i64 - 1 { continue; }
+                    let n = b as usize * RW + a as usize;
+                    let cost = (step / k[n].max(0.02)) as u32 + 1;
+                    debug_assert!((cost as usize) < DEAREST_STEP);
+                    if d + cost < far[n] { (far[n], next[n]) = (d + cost, i as u32); waiting[(d + cost) as usize % DEAREST_STEP].push(n as u32); still_waiting += 1; }
+                }
+            }
+            waiting[d as usize % DEAREST_STEP] = here;
+            d += 1;
+        }
+        next
+    }
+
     /// Cheapest ways from many sources to a set of ends; what is carried widens the way, so ways join into trunks.
     fn route(&self, k: &mut [f32], from: &[usize], ends: &[bool], up: f32, rounds: usize, gain: f32) -> Vec<f32> {
         let mut flux = vec![0.0f32; RN];
         for _ in 0..rounds {
-            let (mut far, mut next) = (vec![u32::MAX; RN], vec![u32::MAX; RN]);
-            let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
-            for i in 0..RN { if ends[i] { far[i] = 0; heap.push(Reverse((0, i as u32))); } }
-            while let Some(Reverse((d, i))) = heap.pop() {
-                let i = i as usize;
-                if d > far[i] { continue; }
-                let (x, y) = (i % RW, i / RW);
-                for (dx, dy, l) in [(-1i64, 0i64, 1.0f32), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.41), (1, -1, 1.41), (-1, 1, 1.41), (1, 1, 1.41)] {
-                    let (a, b) = (x as i64 + dx, y as i64 + dy);
-                    if a < 1 || b < 1 || a >= RW as i64 - 1 || b >= RH as i64 - 1 { continue; }
-                    let n = b as usize * RW + a as usize;
-                    // The search walks back from the end, so a step down here is a step up for what flows.
-                    let cost = (l * (1.0 + up * -(dy as f32)).max(0.15) * 64.0 / k[n].max(0.02)) as u32 + 1;
-                    if d + cost < far[n] { far[n] = d + cost; next[n] = i as u32; heap.push(Reverse((d + cost, n as u32))); }
-                }
-            }
+            let next = Self::way_on_to_the_nearest_end(k, from, ends, up);
             flux.iter_mut().for_each(|v| *v = 0.0);
             for s in from {
                 let (mut i, mut n) = (*s, 0);
@@ -731,25 +787,33 @@ let out = turn.sin().min(0.35);
     }
 
     fn eat_outward(&mut self, from: &[usize], cells: usize, front: &Front, top: &[usize]) -> usize {
-        const LEAST_ROOF_CELLS: usize = 9;
-        const RUBBLE_SLOWS_IT: f32 = 7.0;
-        const TICKS_PER_UNIT: f32 = 256.0;
-        let mut reached: std::collections::BinaryHeap<_> = from.iter().map(|i| std::cmp::Reverse((0u64, *i))).collect();
-        let mut seen = std::collections::HashSet::new();
+        let mut reached: BinaryHeap<_> = from.iter().map(|i| Reverse((0u64, *i))).collect();
+        let mut met: HashMap<usize, Met, BuildHasherDefault<PlaceHasher>> = HashMap::default();
         let mut took = 0;
-        while let Some(std::cmp::Reverse((when, i))) = reached.pop() {
+        while let Some(Reverse((when, i))) = reached.pop() {
             if took >= cells { break; }
-            if !seen.insert(i) { continue; }
+            let here = met.entry(i).or_insert(Met { eaten: false, soonest: 0, holds_sideways: 0.0, holds_up_and_down: 0.0 });
+            if std::mem::replace(&mut here.eaten, true) { continue; }
             if self.mat[i] != 0 { self.mat[i] = 0; took += 1; }
             let (x, y) = (i % CW, i / CW);
-            for (a, b, steep) in [(x.wrapping_sub(1), y, 1.0), (x + 1, y, 1.0), (x, y - 1, front.wide_over_high), (x, y + 1, front.wide_over_high)] {
-                if a >= CW || b + 4 >= CH || b < top[a] + LEAST_ROOF_CELLS || seen.contains(&c(a, b)) { continue; }
-                let rubble = if b as f32 > front.floor + 9.0 * (noise(self.seed ^ 93, a as f32 / 21.0, front.floor) - 0.5) { RUBBLE_SLOWS_IT } else { 1.0 };
-                let wait = if self.mat[c(a, b)] == 0 { front.wait_in_the_open } else { self.withstands(a, b, front.lobe_cells) * steep * rubble };
-                reached.push(std::cmp::Reverse((when + (wait * TICKS_PER_UNIT) as u64 + 1, c(a, b))));
+            for (a, b, sideways) in [(x.wrapping_sub(1), y, true), (x + 1, y, true), (x, y - 1, false), (x, y + 1, false)] {
+                if a >= CW || b + 4 >= CH || b < top[a] + LEAST_ROOF_OVER_WHAT_IS_EATEN_CELLS { continue; }
+                let next = met.entry(c(a, b)).or_insert_with(|| self.meets(a, b, front));
+                if next.eaten { continue; }
+                let then = when + if sideways { next.holds_sideways } else { next.holds_up_and_down } as u64 + 1;
+                if then < next.soonest { next.soonest = then; reached.push(Reverse((then, c(a, b)))); }
             }
         }
         took
+    }
+
+    fn meets(&self, x: usize, y: usize, front: &Front) -> Met {
+        const RUBBLE_SLOWS_IT: f32 = 7.0;
+        const TICKS_PER_UNIT: f32 = 256.0;
+        if self.mat[c(x, y)] == 0 { return Met { eaten: false, soonest: u64::MAX, holds_sideways: front.wait_in_the_open * TICKS_PER_UNIT, holds_up_and_down: front.wait_in_the_open * TICKS_PER_UNIT }; }
+        let rubble = if y as f32 > front.floor + 9.0 * (noise(self.seed ^ 93, x as f32 / 21.0, front.floor) - 0.5) { RUBBLE_SLOWS_IT } else { 1.0 };
+        let holds = self.withstands(x, y, front.lobe_cells);
+        Met { eaten: false, soonest: u64::MAX, holds_sideways: holds * rubble * TICKS_PER_UNIT, holds_up_and_down: holds * front.wide_over_high * rubble * TICKS_PER_UNIT }
     }
 
     fn withstands(&self, x: usize, y: usize, lobe_cells: f32) -> f32 {
@@ -841,8 +905,6 @@ let out = turn.sin().min(0.35);
         self.warp(|x, y| (pick(&sx, x / 4.0, y / 4.0) * 4.0, pick(&sy, x / 4.0, y / 4.0) * 4.0));
     }
 
-    /// Pressed from the side, stiff beds buckle at a length of their own and soft ones fill in round them.
-    /// A bed too stiff to bend further breaks, and one side rides up over the other.
     fn fold(&mut self, f: f32, rng: &mut Rng) {
         let stiff: Vec<f32> = (0..QW * QH).map(|i| self.of(c(i % QW * 4, i / QW * 4)).map_or(0.05, |m| 0.10 + m.hard * (1.0 - m.creep))).collect();
         let stiff = blur(&stiff, QW, QH, 2);
@@ -1451,18 +1513,45 @@ fn pick(f: &[f32], x: f32, y: f32) -> f32 {
 
 /// Twice a running mean; the edge value carries on past the edge.
 pub fn blur(f: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    const TILE: usize = 32;
     let mut a = f.to_vec();
-    for _ in 0..2 { for (step, len, lines, next) in [(1usize, w, h, w), (w, h, w, 1usize)] {
-        if len == 1 { continue; }
-        let mut line = vec![0.0f64; len + 1];
-        for l in 0..lines {
-            for p in 0..len { line[p + 1] = line[p] + a[l * next + p * step] as f64; }
-            for p in 0..len {
-                let (lo, hi) = (p.saturating_sub(r), (p + r + 1).min(len));
-                a[l * next + p * step] = ((line[hi] - line[lo]) / (hi - lo) as f64) as f32;
+    let mut hline = vec![0.0f64; w + 1];
+    let mut vsums = vec![0.0f64; (h + 1) * TILE];
+    for _ in 0..2 {
+        if w > 1 {
+            for y in 0..h {
+                let row = &mut a[y * w..(y + 1) * w];
+                hline[0] = 0.0;
+                for x in 0..w { hline[x + 1] = hline[x] + row[x] as f64; }
+                for x in 0..w {
+                    let (lo, hi) = (x.saturating_sub(r), (x + r + 1).min(w));
+                    row[x] = ((hline[hi] - hline[lo]) / (hi - lo) as f64) as f32;
+                }
             }
         }
-    } }
+        if h > 1 {
+            let mut x0 = 0;
+            while x0 < w {
+                let cols = TILE.min(w - x0);
+                vsums[..cols].fill(0.0);
+                for y in 0..h {
+                    let row = &a[y * w + x0..y * w + x0 + cols];
+                    let (prev, next) = vsums.split_at_mut((y + 1) * TILE);
+                    let prev_row = &prev[y * TILE..y * TILE + cols];
+                    for k in 0..cols { next[k] = prev_row[k] + row[k] as f64; }
+                }
+                for y in 0..h {
+                    let (lo, hi) = (y.saturating_sub(r), (y + r + 1).min(h));
+                    let inv = (hi - lo) as f64;
+                    let lo_row = &vsums[lo * TILE..lo * TILE + cols];
+                    let hi_row = &vsums[hi * TILE..hi * TILE + cols];
+                    let out = &mut a[y * w + x0..y * w + x0 + cols];
+                    for k in 0..cols { out[k] = ((hi_row[k] - lo_row[k]) / inv) as f32; }
+                }
+                x0 += cols;
+            }
+        }
+    }
     a
 }
 
@@ -1472,8 +1561,82 @@ mod tests {
 
     const SURFACE: usize = 300;
 
+    fn eat_asking_the_rock_every_time(land: &mut Canvas, from: &[usize], cells: usize, front: &Front, top: &[usize]) -> usize {
+        const LEAST_ROOF_CELLS: usize = 9;
+        const RUBBLE_SLOWS_IT: f32 = 7.0;
+        const TICKS_PER_UNIT: f32 = 256.0;
+        let mut reached: std::collections::BinaryHeap<_> = from.iter().map(|i| std::cmp::Reverse((0u64, *i))).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut took = 0;
+        while let Some(std::cmp::Reverse((when, i))) = reached.pop() {
+            if took >= cells { break; }
+            if !seen.insert(i) { continue; }
+            if land.mat[i] != 0 { land.mat[i] = 0; took += 1; }
+            let (x, y) = (i % CW, i / CW);
+            for (a, b, steep) in [(x.wrapping_sub(1), y, 1.0), (x + 1, y, 1.0), (x, y - 1, front.wide_over_high), (x, y + 1, front.wide_over_high)] {
+                if a >= CW || b + 4 >= CH || b < top[a] + LEAST_ROOF_CELLS || seen.contains(&c(a, b)) { continue; }
+                let rubble = if b as f32 > front.floor + 9.0 * (noise(land.seed ^ 93, a as f32 / 21.0, front.floor) - 0.5) { RUBBLE_SLOWS_IT } else { 1.0 };
+                let wait = if land.mat[c(a, b)] == 0 { front.wait_in_the_open } else { land.withstands(a, b, front.lobe_cells) * steep * rubble };
+                reached.push(std::cmp::Reverse((when + (wait * TICKS_PER_UNIT) as u64 + 1, c(a, b))));
+            }
+        }
+        took
+    }
+
+    #[test]
+    fn asking_the_rock_once_eats_the_same_hollow_as_asking_it_every_time() {
+        for (wide_over_high, wait_in_the_open) in [(2.3f32, 40.0f32), (0.7, 0.12)] {
+            let front = || Front { wide_over_high, floor: 430.0, lobe_cells: 24.0, wait_in_the_open };
+            let (mut once, mut every_time) = (flat_block(), flat_block());
+            let top = once.tops();
+            let from = [c(700, 420), c(760, 400)];
+            assert_eq!(once.eat_outward(&from, 9000, &front(), &top), eat_asking_the_rock_every_time(&mut every_time, &from, 9000, &front(), &top));
+            assert!(once.mat == every_time.mat);
+            assert_eq!(once.eat_outward(&[c(800, 470)], 6000, &front(), &top), eat_asking_the_rock_every_time(&mut every_time, &[c(800, 470)], 6000, &front(), &top));
+            assert!(once.mat == every_time.mat);
+        }
+    }
+
+    fn way_on_by_searching_the_whole_map(k: &[f32], ends: &[bool], up: f32) -> Vec<u32> {
+        let (mut far, mut next) = (vec![u32::MAX; RN], vec![u32::MAX; RN]);
+        let mut heap: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
+        for i in 0..RN { if ends[i] { far[i] = 0; heap.push(Reverse((0, i as u32))); } }
+        while let Some(Reverse((d, i))) = heap.pop() {
+            let i = i as usize;
+            if d > far[i] { continue; }
+            let (x, y) = (i % RW, i / RW);
+            for (dx, dy, l) in [(-1i64, 0i64, 1.0f32), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.41), (1, -1, 1.41), (-1, 1, 1.41), (1, 1, 1.41)] {
+                let (a, b) = (x as i64 + dx, y as i64 + dy);
+                if a < 1 || b < 1 || a >= RW as i64 - 1 || b >= RH as i64 - 1 { continue; }
+                let n = b as usize * RW + a as usize;
+                // The search walks back from the end, so a step down here is a step up for what flows.
+                let cost = (l * (1.0 + up * -(dy as f32)).max(0.15) * 64.0 / k[n].max(0.02)) as u32 + 1;
+                if d + cost < far[n] { far[n] = d + cost; next[n] = i as u32; heap.push(Reverse((d + cost, n as u32))); }
+            }
+        }
+        next
+    }
+
+    #[test]
+    fn a_search_that_stops_at_the_last_source_finds_the_same_ways_as_one_of_the_whole_map() {
+        for (seed, up) in [(3u64, -0.35f32), (11, 0.25), (42, 0.45)] {
+            let mut rng = Rng::new(seed);
+            let mut k: Vec<f32> = (0..RN).map(|i| if hash(seed, i as i64, 1) < 0.1 { 0.0 } else { 0.05 + 6.0 * noise(seed, (i % RW) as f32 / 30.0, (i / RW) as f32 / 20.0) }).collect();
+            for i in 0..RN / 9 { k[i] = 0.02; }
+            let mut ends = vec![false; RN];
+            for _ in 0..40 { ends[(10 + (rng.unit() * (RH - 20) as f32) as usize) * RW + 4 + (rng.unit() * (RW - 9) as f32) as usize] = true; }
+            let from: Vec<usize> = (0..80).map(|_| (10 + (rng.unit() * (RH - 20) as f32) as usize) * RW + 4 + (rng.unit() * (RW - 9) as f32) as usize).collect();
+            let (quick, whole) = (Canvas::way_on_to_the_nearest_end(&k, &from, &ends, up), way_on_by_searching_the_whole_map(&k, &ends, up));
+            for s in &from {
+                let mut i = *s;
+                while whole[i] != u32::MAX { assert_eq!(quick[i], whole[i], "seed {seed}"); i = whole[i] as usize; }
+                assert_eq!(quick[i], u32::MAX);
+            }
+        }
+    }
+
     fn flat_block() -> Canvas {
-        let mut c = Canvas::make(521);
+        let mut c = crate::tests::plain_canvas(521).clone();
         for i in 0..CN { c.mat[i] = u8::from(i / CW >= SURFACE); }
         c.wall = c.mat.clone();
         (c.level, c.zoom) = (CH, 1.0);
@@ -1520,7 +1683,7 @@ mod tests {
     #[test]
     fn a_person_can_travel_far_under_most_land_near_or_vast() {
         const LEAST_PERSONS_WIDE_IN_MOST_WORLDS: f32 = 25.0;
-        let mut walks: Vec<f32> = (0..8).map(|seed| Canvas::make(seed).explored().persons_wide).collect();
+        let mut walks: Vec<f32> = (0..8).map(|seed| crate::tests::plain_canvas(seed).explored().persons_wide).collect();
         walks.sort_by(f32::total_cmp);
         assert!(walks[3] > LEAST_PERSONS_WIDE_IN_MOST_WORLDS, "walks in person heights {walks:.1?}");
     }
@@ -1529,7 +1692,7 @@ mod tests {
     fn no_hollow_a_person_fits_in_stays_sealed() {
         const MOST_LEFT_SEALED: f32 = 0.02;
         for seed in [3, 8, 405, 473] {
-            let mut c = Canvas::make(seed);
+            let mut c = crate::tests::plain_canvas(seed).clone();
             c.let_shut_water_out();
             c.clear_crumbs();
             let e = c.explored();
@@ -1548,7 +1711,7 @@ mod tests {
 
     #[test]
     fn hollows_come_in_many_sizes_inside_one_cave() {
-        let vast = (0..200).map(Canvas::make).filter(|c| c.person_cells() < 10.3 && c.caverns(0, 0, CW, CH).first().is_some_and(|r| r.0 > 20_000)).take(6);
+        let vast = (0..200).map(crate::tests::plain_canvas).filter(|c| c.person_cells() < 10.3 && c.caverns(0, 0, CW, CH).first().is_some_and(|r| r.0 > 20_000)).take(6);
         let (mut nook, mut room, mut hall) = (0, 0, 0);
         for c in vast {
             let open: Vec<f32> = c.mat.iter().map(|m| f32::from(*m == 0)).collect();

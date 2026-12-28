@@ -141,13 +141,13 @@ impl Body {
         strokes
     }
 
-    fn tailward(&self, w: &Walk, j: usize) -> (f32, f32) {
+    pub fn tailward(&self, w: &Walk, j: usize) -> (f32, f32) {
         let j = j.min(w.trunk.len() - 2);
         let (a, b) = (&self.n[w.trunk[j] as usize], &self.n[w.trunk[j + 1] as usize]);
         (b.x - a.x, b.y - a.y)
     }
 
-    pub fn point_up(&mut self) {
+    pub fn point_up(&mut self, off_the_ground: Option<&[(f32, f32)]>) {
         let Some(w) = self.walk.take() else { return };
         let many = w.trunk.len() as f32;
         let middle = w.trunk.iter().map(|i| &self.n[*i as usize]).fold((0.0, 0.0), |a, n| (a.0 + n.x / many, a.1 + n.y / many));
@@ -161,7 +161,19 @@ impl Body {
                 self.n[w.trunk[j] as usize].up = (x / out, y / out);
                 continue;
             }
-            let sign = if w.swims { if across.1 <= 0.0 { 1.0 } else { -1.0 } } else { -w.side() };
+            let sign = match off_the_ground {
+                _ if w.swims => if across.1 <= 0.0 { 1.0 } else { -1.0 },
+                Some(off) => {
+                    let (l, off) = (off[j].0.hypot(off[j].1).max(1e-3), off[j]);
+                    let off = (off.0 / l, off.1 / l);
+                    let lies_along_the_ground = across.0 * off.0 + across.1 * off.1;
+                    let up = (across.0 * lies_along_the_ground + off.0 * (1.0 - lies_along_the_ground.abs()), across.1 * lies_along_the_ground + off.1 * (1.0 - lies_along_the_ground.abs()));
+                    let l = up.0.hypot(up.1).max(1e-3);
+                    self.n[w.trunk[j] as usize].up = (up.0 / l, up.1 / l);
+                    continue;
+                }
+                None => -w.side(),
+            };
             self.n[w.trunk[j] as usize].up = (sign * across.0, sign * across.1);
         }
         self.walk = Some(w);

@@ -161,12 +161,12 @@ pub fn settle_diggers(c: &mut Canvas, seed: u64) -> usize {
 mod tests {
     use super::*;
 
-    fn worlds() -> Vec<Canvas> { [521, 833].map(Canvas::make).into() }
+    fn worlds() -> Vec<Canvas> { [521, 833].map(|seed| crate::tests::plain_canvas(seed).clone()).into() }
 
     #[test]
     fn a_digger_never_opens_ground_harder_than_it_can_dig() {
         for (k, before) in worlds().into_iter().enumerate() {
-            let mut after = Canvas::make([521, 833][k]);
+            let mut after = before.clone();
             let mut rng = Rng::new(k as u64);
             let who = Digger { digs_up_to_hardness: 0.6, turns: 60, eats_wood: false, ..Digger::born(40.0, &[0.5], &mut rng) };
             for mouth in (40..CW - 40).step_by(90) { dig(&mut after, &who, mouth, None, &mut rng); }
@@ -177,12 +177,12 @@ mod tests {
 
     #[test]
     fn a_kind_that_clings_digs_nearer_to_bark_than_one_that_does_not() {
-        let mut land = Canvas::make(521);
+        let mut land = crate::tests::plain_canvas(521).clone();
         let soft = land.kinds.iter().position(|m| m.hard < 0.5).expect("a soft kind") as u8 + 1;
         let bark = land.add_kind(Made::Root, [120.0; 3], 0.92);
         for i in 0..CW * CH { land.mat[i] = if i / CW < 200 { 0 } else if (CW / 2 + 60..CW / 2 + 80).contains(&(i % CW)) { bark } else { soft }; }
         let mean_way_off = |clings: f32| (0..6).map(|seed| {
-            let mut c = Canvas::make(521);
+            let mut c = crate::tests::plain_canvas(521).clone();
             (c.mat, c.kinds) = (land.mat.clone(), land.kinds.clone());
             let mut rng = Rng::new(seed);
             let who = Digger { digs_up_to_hardness: 0.6, bore_cells: 5.0, turns: 60, clings, ..Digger::born(40.0, &[0.5], &mut rng) };
@@ -198,7 +198,7 @@ mod tests {
     #[test]
     fn diggers_leave_most_of_the_ground_standing() {
         for seed in [6, 28, 521] {
-            let mut c = Canvas::make(seed);
+            let mut c = crate::tests::plain_canvas(seed).clone();
             let near_the_top = |c: &Canvas, tops: &[usize]| (0..CW).map(|x| (tops[x]..(tops[x] + DEPTH_OF_DUG_GROUND_CELLS).min(CH)).filter(|y| c.mat[y * CW + x] != 0).count()).sum::<usize>() as f32;
             let tops = c.tops();
             let before = near_the_top(&c, &tops);
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn a_den_in_soft_ground_is_one_hollow_with_a_way_out() {
-        let mut c = Canvas::make(521);
+        let mut c = crate::tests::plain_canvas(521).clone();
         let soft = c.kinds.iter().position(|m| m.hard < 0.5).expect("a soft kind") as u8 + 1;
         for i in 0..CW * CH { c.mat[i] = if i / CW < 200 { 0 } else { soft }; }
         let mut rng = Rng::new(4);

@@ -26,6 +26,9 @@ pub struct Ground {
     pub small: crate::small::Small,
     pub seep: crate::seep::Seep,
     pub crawl: crate::crawl::Crawl,
+    pub sealed: Option<crate::sealed::Shut>,
+    pub time_as_it_is: Vec<f32>,
+    pub limbs: Vec<crate::root::Limb>,
     pub dug: Vec<f32>,
     pub land: Land,
     pub day: crate::day::Day,
@@ -42,6 +45,8 @@ pub struct Ground {
     pub far: Vec<u8>,
     pub skyline: f32,
     pub liquid: [f32; 3],
+    #[cfg(feature = "default_look")]
+    pub waters: crate::waters::Waters,
     /// How much of the sky is shut out here, 1 for all of it.
     pub shut: Vec<f32>,
     /// Light coming in over the top of the view, for each slant, and light that crystals give off.
@@ -76,14 +81,18 @@ pub struct Ground {
 pub fn at(x: usize, y: usize) -> usize { y * W + x }
 
 impl Ground {
+    #[inline]
     pub fn solid(&self, i: usize) -> bool { matches!(self.cell[i], Cell::Rock | Cell::Loose | Cell::Drip) }
 
     /// Ground a tip fits into: loose grains, or rock along a crack.
+    #[inline]
     pub fn enter(&self, i: usize) -> bool { self.cell[i] == Cell::Loose || (self.cell[i] == Cell::Rock && self.k[i] > 0.03) }
 
     /// Where tissue can stand: air, or water.
+    #[inline]
     pub fn open(&self, i: usize) -> bool { matches!(self.cell[i], Cell::Air | Cell::Water) }
 
+    #[inline]
     pub fn matter(&self, i: usize) -> &Matter { &self.kinds[self.bed[i].max(1) as usize - 1] }
 
     pub fn make(seed: u64, r: &Rates, land: Land, c: &Canvas) -> Self {
@@ -98,8 +107,11 @@ impl Ground {
         let t = 0.10 + 0.55 * n[1].sqrt() + if (5..8).contains(&tint) { 0.35 } else { 0.0 };
         let liquid = [0, 1, 2].map(|k| [26.0, 62.0, 74.0][k] * (1.0 - t) + n[6 + k] * 0.55 * t);
         let mut g = Ground {
-            land, day: Default::default(), weathered: [0, 0], year: None, fossils: vec![], net: Default::default(), small: Default::default(), seep: Default::default(), crawl: Default::default(), dug: vec![0.0; N], fall: vec![], kinds: c.kinds.clone(), lay: part(&c.lay), along: part(&c.along), zoom: c.zoom,
-            far: c.seen_from_afar(), skyline: tops.iter().sum::<usize>() as f32 / CW as f32, liquid, shut: vec![0.0; N], sill: vec![], gleam: vec![0.0; N], lamp: vec![0.0; N],
+            land, day: Default::default(), weathered: [0, 0], year: None, fossils: vec![], net: Default::default(), small: Default::default(), seep: Default::default(), crawl: Default::default(), sealed: None, time_as_it_is: (0..N).map(|i| c.time_as_it_is((y0 + i / W) * CW + x0 + i % W)).collect(), limbs: vec![], dug: vec![0.0; N], fall: vec![], kinds: c.kinds.clone(), lay: part(&c.lay), along: part(&c.along), zoom: c.zoom,
+            far: c.seen_from_afar(), skyline: tops.iter().sum::<usize>() as f32 / CW as f32, liquid,
+            #[cfg(feature = "default_look")]
+            waters: crate::waters::Waters::clear(liquid),
+            shut: vec![0.0; N], sill: vec![], gleam: vec![0.0; N], lamp: vec![0.0; N],
             seed, film: vec![0.0; N], depth: vec![1.0; N], humus: vec![0.0; N], web: vec![0.0; N], worked: vec![0.0; N],
             cell: vec![Cell::Air; N], bed: vec![0; N], hard: vec![0.5; N], k: vec![0.0; N], flux: vec![0.0; N],
             under: vec![false; N], water: vec![0.0; N], water_cap: vec![0.0; N], dead: vec![0.0; N], dead_cap: vec![0.0; N],
@@ -121,11 +133,15 @@ impl Ground {
         let lit: Vec<f32> = (0..N).map(|i| if g.cell[i] == Cell::Rock && g.matter(i).made == Made::Crystal && hash(seed ^ 0x61, g.bed[i] as i64, 0) < 0.6 { 1.0 } else { 0.0 }).collect();
         g.gleam = blur(&lit, W, H, 16).iter().map(|v| (v * 1.3).min(0.55)).collect();
         g.net = crate::net::Net::grow(&mut g, seed);
+        g.sealed = crate::sealed::the_sealed_place(&g);
+        if let Some(s) = g.sealed.clone() { crate::sealed::show_signs(&mut g, &s); }
         g.relight();
         let mut small = crate::small::Small::settle(&g, &c.foliage, (x0, y0));
         g.crawl = crate::crawl::Crawl::settle(&g, &small);
         g.crawl.wear_down(&mut small);
         g.small = small;
+        let seen = |p: (f32, f32)| (p.0 - x0 as f32, p.1 - y0 as f32);
+        g.limbs = c.limbs.iter().map(|l| crate::root::Limb { a: seen(l.a), b: seen(l.b), r: l.r }).collect();
         g
     }
 
@@ -135,18 +151,22 @@ impl Ground {
         let tops = c.ground_tops();
         let wood = |kind: u8| kind != 0 && c.kinds[kind as usize - 1].made == Made::Root;
         let blocks: Vec<bool> = (0..c.mat.len()).map(|i| c.mat[i] != 0 && !(i / CW < tops[i % CW] && wood(c.mat[i]))).collect();
+        let mut row = vec![1.0f32; CW];
+        let mut next = vec![0.0f32; CW];
         for s in DIRS {
-            let mut row = vec![1.0f32; CW];
+            row.fill(1.0);
             for y in 0..y0 + H {
                 if y == y0 { self.sill.push(row[x0..x0 + W].to_vec()); }
-                let mut next = vec![0.0; CW];
+                let b_row = &blocks[y * CW..(y + 1) * CW];
                 for x in 0..CW {
                     let fx = (x as f32 - s).clamp(0.0, CW as f32 - 1.001);
-                    let v = row[fx as usize] * (1.0 - fx.fract()) + row[fx as usize + 1] * fx.fract();
-                    if y >= y0 && (x0..x0 + W).contains(&x) { seen[at(x - x0, y - y0)] += v / DIRS.len() as f32; }
-                    next[x] = if blocks[y * CW + x] { 0.0 } else { v };
+                    let a = fx as usize;
+                    let f = fx - a as f32;
+                    let v = row[a] * (1.0 - f) + row[a + 1] * f;
+                    if y >= y0 && x >= x0 && x < x0 + W { seen[at(x - x0, y - y0)] += v / DIRS.len() as f32; }
+                    next[x] = if b_row[x] { 0.0 } else { v };
                 }
-                row = next;
+                std::mem::swap(&mut row, &mut next);
             }
         }
         for (i, v) in seen.iter_mut().enumerate() { let (x, y) = (x0 + i % W, y0 + i / W); if c.mat[y * CW + x] == 0 && y < tops[x] && wood(c.wall[y * CW + x]) { *v = 0.0; } }
@@ -334,22 +354,35 @@ impl Ground {
     /// The same strengthening law, for life too small to be a body.
     pub fn skin(&mut self, r: &Rates) {
         for i in W + 1..N - W - 1 {
-            self.worked[i] *= 0.97;
+            let worked = self.worked[i] * 0.97;
+            self.worked[i] = worked;
             if self.cell[i] != Cell::Loose { continue; }
-            let from = [i - 1, i + 1, i - W, i + W].iter().map(|n| self.web[*n]).fold(self.web[i], f32::max);
-            let eat = from * self.dead[i].min(1.0) * self.water[i];
-            self.web[i] = adapt(self.web[i], eat, r.web_gain * 8.0, r.body_gamma, r.web_decay * 8.0).min(1.0);
-            // Litter that is worked in and rotted leaves the ground darker.
-            self.humus[i] = (self.humus[i] + (0.004 * self.web[i] + 0.02 * self.worked[i]) * self.dead[i]).min(1.0);
+            let from = self.web[i].max(self.web[i - 1]).max(self.web[i + 1]).max(self.web[i - W]).max(self.web[i + W]);
+            if from != 0.0 {
+                let eat = from * self.dead[i].min(1.0) * self.water[i];
+                self.web[i] = adapt(self.web[i], eat, r.web_gain * 8.0, r.body_gamma, r.web_decay * 8.0).min(1.0);
+                // Litter that is worked in and rotted leaves the ground darker.
+                self.humus[i] = (self.humus[i] + (0.004 * self.web[i] + 0.02 * worked) * self.dead[i]).min(1.0);
+            } else if worked != 0.0 {
+                self.humus[i] = (self.humus[i] + (0.02 * worked) * self.dead[i]).min(1.0);
+            }
         }
-        for i in W + 1..N - W - 1 {
-            // A side column has its neighbour on the far side of the map.
-            if i % W == 0 || i % W == W - 1 || !self.solid(i) || self.cell[i] == Cell::Drip { continue; }
-            let l = [i - 1, i + 1, i - W, i + W].iter().filter(|n| self.open(**n)).map(|n| self.light[*n]).fold(-1.0, f32::max);
-            if l < 0.0 { self.film[i] = 0.0; continue; }
-            let take = l * (0.12 + self.water[i]).min(0.6) + self.dead[i].min(1.0) * 0.05;
-            self.film[i] = adapt(self.film[i], take, r.film_gain, r.body_gamma, r.film_decay).min(1.0);
-            self.dead[i] = (self.dead[i] + self.film[i] * r.film_litter).min(3.0);
+        for y in 1..H - 1 {
+            let base = y * W;
+            for x in 1..W - 1 {
+                let i = base + x;
+                let cell = self.cell[i];
+                if !matches!(cell, Cell::Rock | Cell::Loose) { continue; }
+                let mut l = -1.0f32;
+                for n in [i - 1, i + 1, i - W, i + W] {
+                    if self.open(n) { l = l.max(self.light[n]); }
+                }
+                if l < 0.0 { self.film[i] = 0.0; continue; }
+                let take = l * (0.12 + self.water[i]).min(0.6) + self.dead[i].min(1.0) * 0.05;
+                let film = adapt(self.film[i], take, r.film_gain, r.body_gamma, r.film_decay).min(1.0);
+                self.film[i] = film;
+                self.dead[i] = (self.dead[i] + film * r.film_litter).min(3.0);
+            }
         }
     }
 
@@ -415,30 +448,43 @@ impl Ground {
 
     /// Skylight: a fan of directions swept down the grid, stopped by solids and thinned by tissue.
     pub fn relight(&mut self) {
-        let me = &*self;
-        let one = |n: usize, s: f32| {
-            let (mut out, mut row) = (vec![0.0f32; N], me.sill[n].clone());
+        self.light.fill(0.0);
+        let mut row = vec![0.0f32; W];
+        let mut next = vec![0.0f32; W];
+        let dirs_len = DIRS.len() as f32;
+        for (n, &s) in DIRS.iter().enumerate() {
+            row.copy_from_slice(&self.sill[n]);
             for y in 0..H {
-                let mut next = vec![0.0; W];
+                let base = y * W;
+                let cells = &self.cell[base..base + W];
+                let shade = &self.shade[base..base + W];
+                let light = &mut self.light[base..base + W];
                 for x in 0..W {
                     let fx = x as f32 - s;
-                    let v = if fx < 0.0 { row[0] } else if fx >= (W - 1) as f32 { row[W - 1] } else {
+                    let v = if fx < 0.0 {
+                        row[0]
+                    } else if fx >= (W - 1) as f32 {
+                        row[W - 1]
+                    } else {
                         let a = fx as usize;
                         let f = fx - a as f32;
                         row[a] * (1.0 - f) + row[a + 1] * f
                     };
-                    let i = at(x, y);
-                    out[i] = v / DIRS.len() as f32;
-                    let clear = if me.cell[i] == Cell::Water { 0.988 } else { 1.0 };
-                    next[x] = if me.solid(i) { 0.0 } else { v * (1.0 - me.shade[i]).max(0.0) * clear };
+                    light[x] += v / dirs_len;
+                    next[x] = match cells[x] {
+                        Cell::Air => v * (1.0 - shade[x]).max(0.0),
+                        Cell::Water => v * (1.0 - shade[x]).max(0.0) * 0.988,
+                        _ => 0.0,
+                    };
                 }
-                row = next;
+                std::mem::swap(&mut row, &mut next);
             }
-            out
-        };
-        let all: Vec<Vec<f32>> = std::thread::scope(|t| DIRS.iter().enumerate().map(|(n, s)| { let one = &one; t.spawn(move || one(n, *s)) }).collect::<Vec<_>>().into_iter().map(|h| h.join().expect("light")).collect());
-        self.light.iter_mut().enumerate().for_each(|(i, v)| *v = all.iter().map(|a| a[i]).sum());
-        for i in 0..N { if !self.solid(i) { self.light[i] = self.light[i].max((self.gleam[i] + self.lamp[i]).min(0.6) * (1.0 - self.shade[i])); } }
+        }
+        for i in 0..N {
+            if !self.solid(i) {
+                self.light[i] = self.light[i].max((self.gleam[i] + self.lamp[i]).min(0.6) * (1.0 - self.shade[i]));
+            }
+        }
     }
 
     /// Where the busiest passages reach a wall, their water runs out and down it.

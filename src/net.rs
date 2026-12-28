@@ -3,7 +3,7 @@ use crate::ground::{at, Cell, Ground, H, N, W};
 use crate::growth::{self, Habit};
 use crate::history::{blur, Made};
 use crate::law::{adapt, Powers};
-use crate::rng::{hash, Rng};
+use crate::rng::{hash, Rng, noise};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
@@ -39,6 +39,19 @@ pub struct Thread { pub a: (f32, f32), pub b: (f32, f32), pub r: f32, pub kind: 
 
 #[derive(Clone)]
 pub struct Fruit { pub x: f32, pub y: f32, pub off_wall: (f32, f32), pub size: f32, pub kind: usize }
+
+impl Fruit {
+    pub fn stalk(&self, seed: u64, n: usize, v: f32) -> (f32, f32) {
+        let up = if self.off_wall.1 > 0.4 { 1.0 } else { -1.0 };
+        let (lean, tall) = ((hash(seed ^ 0x3EC, n as i64, 1) - 0.5) * 0.8, self.size);
+        (self.x + self.off_wall.0 * tall * v * (1.0 - 0.6 * v) + lean * tall * 0.4 * v * v, self.y + self.off_wall.1 * tall * v * (1.0 - 0.6 * v) + up * tall * 0.6 * v * v)
+    }
+
+    pub fn thin(&self, form: &Form) -> f32 { (self.size * (0.025 + 0.05 * form.tuft)).max(0.22) }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Foot { pub at: (f32, f32), pub r: f32, pub reach: f32, pub only: Option<usize>, pub of: usize, pub most_of_one: usize, pub way: (f32, f32) }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tastes { pub caves: f32, pub soil: f32, pub cracks: f32, pub rock: f32, pub wood: f32 }
@@ -91,6 +104,62 @@ impl Net {
         for which in 0..net.kinds.len() { net.spread(g, seed ^ (which as u64) << 32, which, food_each, &mut held); }
         net.give_light_and_food(g);
         net
+    }
+
+    pub fn grow_toward(&mut self, solid: impl Fn(f32, f32) -> bool, seed: u64, feet: &[Foot]) -> Vec<Option<usize>> {
+        const BLOCK_CELLS: f32 = 16.0;
+        const PIECE_CELLS: f32 = 1.6;
+        const LEAST_SHARE_IN_THE_GROUND: f32 = 0.6;
+        const CORDS_TRIED: usize = 24;
+        const LEAST_REACH_OVER_A_THICK_CORD: f32 = 4.0;
+        const STRAIGHT_OUT_OF_THE_FOOT: f32 = 0.35;
+        const ALONG_THE_CORD_IT_JOINS: f32 = 0.35;
+        const WANDERS_OVER_LONG: f32 = 0.16;
+        const BENDS_ON_THE_WAY: f32 = 2.5;
+        const WIDTH_LEFT_WHERE_IT_JOINS: f32 = 0.8;
+        let block = |p: (f32, f32)| ((p.0 / BLOCK_CELLS).floor() as i32, (p.1 / BLOCK_CELLS).floor() as i32);
+        let mut near: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+        for (n, t) in self.threads.iter().enumerate() { near.entry(block(t.a)).or_default().push(n); }
+        let mut grown = vec![];
+        let mut kept: BTreeMap<usize, usize> = BTreeMap::new();
+        let met = feet.iter().map(|f| {
+            if kept.get(&f.of).is_some_and(|k| *k >= f.most_of_one) { return None; }
+            let (bx, by) = block(f.at);
+            let round = (f.reach / BLOCK_CELLS).ceil() as i32;
+            let far = |n: usize| { let t = &self.threads[n]; (t.a.0 - f.at.0).hypot(t.a.1 - f.at.1) - LEAST_REACH_OVER_A_THICK_CORD * t.r };
+            let mut close: Vec<(f32, usize)> = (by - round..=by + round).flat_map(|y| (bx - round..=bx + round).map(move |x| (x, y))).filter_map(|b| near.get(&b)).flatten().copied()
+                .filter(|n| f.only.is_none_or(|k| k == self.threads[*n].kind) && far(*n) < f.reach).map(|n| (far(n), n)).collect();
+            close.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let (r, kind, pieces, on) = close.into_iter().step_by(3).take(CORDS_TRIED).find_map(|(_, best)| {
+            let (to, r, kind, cord) = { let t = &self.threads[best]; (t.a, t.r, t.kind, (t.b.0 - t.a.0, t.b.1 - t.a.1)) };
+            let (dx, dy) = (to.0 - f.at.0, to.1 - f.at.1);
+            let long = dx.hypot(dy);
+            let pieces = (long / PIECE_CELLS).ceil().max(1.0) as usize;
+            let own = 90.0 * hash(seed ^ 0x3EF, (f.at.0 * 8.0) as i64, (f.at.1 * 8.0) as i64);
+            let at = f.at;
+            let toward = |(x, y): (f32, f32), cells: f32| { let l = x.hypot(y).max(1e-3); (x / l * cells, y / l * cells) };
+            let leaves = toward(f.way, STRAIGHT_OUT_OF_THE_FOOT * long);
+            let along_the_cord = if cord.0 * dx + cord.1 * dy > 0.0 { (-cord.0, -cord.1) } else { cord };
+            let joins = toward(along_the_cord, ALONG_THE_CORD_IT_JOINS * long);
+            let (p, q) = ((at.0 + leaves.0, at.1 + leaves.1), (to.0 + joins.0, to.1 + joins.1));
+            let on = move |k: usize| {
+                let u = k as f32 / pieces as f32;
+                if k == 0 { return at; }
+                if k == pieces { return to; }
+                let v = 1.0 - u;
+                let mix = |a: f32, p: f32, q: f32, b: f32| v * v * v * a + 3.0 * v * v * u * p + 3.0 * v * u * u * q + u * u * u * b;
+                let off = WANDERS_OVER_LONG * (std::f32::consts::PI * u).sin() * (2.0 * noise(seed ^ 0x3F0, own + BENDS_ON_THE_WAY * u, 0.5) - 1.0);
+                (mix(at.0, p.0, q.0, to.0) - dy * off, mix(at.1, p.1, q.1, to.1) + dx * off)
+            };
+            let within = (0..=pieces).filter(|k| { let p = on(*k); solid(p.0, p.1) }).count();
+            (within as f32 >= LEAST_SHARE_IN_THE_GROUND * pieces as f32).then_some((r, kind, pieces, on))
+            })?;
+            for k in 0..pieces { grown.push(Thread { a: on(k), b: on(k + 1), r: f.r + (WIDTH_LEFT_WHERE_IT_JOINS * r - f.r) * (k as f32 + 0.5) / pieces as f32, kind }); }
+            *kept.entry(f.of).or_default() += 1;
+            Some(kind)
+        }).collect();
+        self.threads.extend(grown);
+        met
     }
 
     fn ease(g: &Ground, seed: u64, kind: &Kind, held: &[bool]) -> Vec<f32> {
@@ -148,11 +217,12 @@ impl Net {
         food.extend(&surfacing);
         let hub = |round: usize| food[(round % kind.hubs) * food.len() / kind.hubs];
         let mut borne = Borne::new();
+        let mut scratch = CarryScratch::new();
         for round in 0..ROUNDS_TO_SETTLE.max(kind.hubs) {
-            let flux = Self::carry(&k, &food, &surfacing, hub(round), None);
+            let flux = Self::carry(&k, &food, &surfacing, hub(round), None, &mut scratch);
             for i in 0..GN { if flux[i] > 0.0 { k[i] = adapt(k[i], flux[i] / food.len() as f32, 3.0, kind.gathers, 0.0); } }
         }
-        for round in 0..kind.hubs { Self::carry(&k, &food, &surfacing, hub(round), Some(&mut borne)); }
+        for round in 0..kind.hubs { Self::carry(&k, &food, &surfacing, hub(round), Some(&mut borne), &mut scratch); }
         let zoom = g.zoom.clamp(0.6, 1.5);
         let places = Self::drawn_taut(g, seed, &borne);
         let share = 3.0 / kind.hubs as f32;
@@ -169,20 +239,38 @@ impl Net {
 
     fn drawn_taut(g: &Ground, seed: u64, borne: &Borne) -> BTreeMap<usize, (f32, f32)> {
         let loose = |n: usize| ((n % GW * 2) as f32 + 2.2 * hash(seed ^ 0x3E9, n as i64, 0), (n / GW * 2) as f32 + 2.2 * hash(seed ^ 0x3EA, n as i64, 1));
-        let mut places: BTreeMap<usize, (f32, f32)> = borne.keys().flat_map(|(a, b)| [*a, *b]).map(|n| (n, loose(n))).collect();
-        for _ in 0..PULLS_TO_DRAW_TAUT {
-            let mut pulls: BTreeMap<usize, (f32, f32, f32, u32)> = BTreeMap::new();
-            for ((a, b), f) in borne { for (one, other) in [(a, b), (b, a)] {
-                let (p, pull) = (places[other], pulls.entry(*one).or_default());
-                *pull = (pull.0 + f * p.0, pull.1 + f * p.1, pull.2 + f, pull.3 + 1);
-            } }
-            for (n, (x, y, f, links)) in pulls {
-                let p = places[&n];
-                let next = (0.5 * (p.0 + x / f), 0.5 * (p.1 + y / f));
-                if links > 1 && Self::eaten_through(g, next.0, next.1) { places.insert(n, next); }
+        let mut node_to_idx: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut idx_to_node: Vec<usize> = Vec::new();
+        let mut pos: Vec<(f32, f32)> = Vec::new();
+        for &(a, b) in borne.keys() {
+            for n in [a, b] {
+                node_to_idx.entry(n).or_insert_with(|| {
+                    let id = idx_to_node.len();
+                    idx_to_node.push(n);
+                    pos.push(loose(n));
+                    id
+                });
             }
         }
-        places
+        let edges: Vec<(usize, usize, f32)> = borne.iter().map(|((a, b), f)| (node_to_idx[a], node_to_idx[b], *f)).collect();
+        let mut pulls = vec![(0.0f32, 0.0f32, 0.0f32, 0u32); pos.len()];
+        for _ in 0..PULLS_TO_DRAW_TAUT {
+            pulls.fill((0.0, 0.0, 0.0, 0));
+            for &(ia, ib, f) in &edges {
+                let (pa, pb) = (pos[ia], pos[ib]);
+                let to_a = &mut pulls[ia];
+                *to_a = (to_a.0 + f * pb.0, to_a.1 + f * pb.1, to_a.2 + f, to_a.3 + 1);
+                let to_b = &mut pulls[ib];
+                *to_b = (to_b.0 + f * pa.0, to_b.1 + f * pa.1, to_b.2 + f, to_b.3 + 1);
+            }
+            for (idx, &(x, y, f, links)) in pulls.iter().enumerate() {
+                if links <= 1 { continue; }
+                let p = pos[idx];
+                let next = (0.5 * (p.0 + x / f), 0.5 * (p.1 + y / f));
+                if Self::eaten_through(g, next.0, next.1) { pos[idx] = next; }
+            }
+        }
+        idx_to_node.into_iter().zip(pos).collect()
     }
 
     fn eaten_through(g: &Ground, x: f32, y: f32) -> bool {
@@ -230,33 +318,84 @@ impl Net {
     }
 
     /// Everything found is carried to one hub by its easiest way; `sum` counts what each link bore.
-    fn carry(k: &[f32], food: &[usize], surfacing: &[usize], hub: usize, mut sum: Option<&mut BTreeMap<(usize, usize), f32>>) -> Vec<f32> {
-        let (mut far, mut next) = (vec![u32::MAX; GN], vec![u32::MAX; GN]);
-        let mut heap = BinaryHeap::from([Reverse((0u32, hub as u32))]);
-        far[hub] = 0;
-        while let Some(Reverse((d, i))) = heap.pop() {
-            let i = i as usize;
-            if d > far[i] { continue; }
-            for (dx, dy, l) in [(-1i64, 0i64, 1.0f32), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.41), (1, -1, 1.41), (-1, 1, 1.41), (1, 1, 1.41)] {
-                let (a, b) = ((i % GW) as i64 + dx, (i / GW) as i64 + dy);
-                if a < 1 || b < 1 || a >= GW as i64 - 1 || b >= GH as i64 - 1 { continue; }
-                let n = b as usize * GW + a as usize;
-                if k[n] == 0.0 { continue; }
-                let cost = d + (l * 64.0 / k[n]) as u32 + 1;
-                if cost < far[n] { far[n] = cost; next[n] = i as u32; heap.push(Reverse((cost, n as u32))); }
+    fn carry<'a>(k: &[f32], food: &[usize], surfacing: &[usize], hub: usize, mut sum: Option<&mut BTreeMap<(usize, usize), f32>>, sc: &'a mut CarryScratch) -> &'a [f32] {
+        for &i in &sc.touched { sc.far[i] = u32::MAX; sc.next[i] = u32::MAX; sc.flux[i] = 0.0; }
+        sc.touched.clear();
+        sc.heap.clear();
+        sc.far[hub] = 0;
+        sc.touched.push(hub);
+        sc.heap.push(Reverse((0u32, hub as u32)));
+        let (mut waiting_food, mut waiting_surf) = (0usize, 0usize);
+        for &f in food {
+            let tag = if surfacing.contains(&f) { 2u8 } else { 1u8 };
+            let prev = sc.wanted[f];
+            if prev < tag {
+                if prev == 1 { waiting_food -= 1; }
+                sc.wanted[f] = tag;
+                if tag == 2 { waiting_surf += 1; } else { waiting_food += 1; }
             }
         }
-        let mut flux = vec![0.0f32; GN];
+        let max_dist = if waiting_surf == 0 { FARTHEST_WORTH_A_MEAL } else { FARTHEST_WORTH_SURFACING.max(FARTHEST_WORTH_A_MEAL) };
+        const STEPS: [(i64, i64, f32); 8] = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0), (-1, -1, 1.41), (1, -1, 1.41), (-1, 1, 1.41), (1, 1, 1.41)];
+        while let Some(Reverse((d, i))) = sc.heap.pop() {
+            let i = i as usize;
+            if d > sc.far[i] { continue; }
+            if d > max_dist { break; }
+            if d > FARTHEST_WORTH_A_MEAL && waiting_surf == 0 { break; }
+            match sc.wanted[i] {
+                1 => { waiting_food -= 1; if waiting_food == 0 && waiting_surf == 0 { break; } }
+                2 => { waiting_surf -= 1; if (waiting_food == 0 || d > FARTHEST_WORTH_A_MEAL) && waiting_surf == 0 { break; } }
+                _ => {}
+            }
+            let (ix, iy) = ((i % GW) as i64, (i / GW) as i64);
+            for (dx, dy, l) in STEPS {
+                let (a, b) = (ix + dx, iy + dy);
+                if a < 1 || b < 1 || a >= GW as i64 - 1 || b >= GH as i64 - 1 { continue; }
+                let n = b as usize * GW + a as usize;
+                let kn = k[n];
+                if kn == 0.0 { continue; }
+                let cost = d + (l * 64.0 / kn) as u32 + 1;
+                if cost < sc.far[n] {
+                    if sc.far[n] == u32::MAX { sc.touched.push(n); }
+                    sc.far[n] = cost;
+                    sc.next[n] = i as u32;
+                    sc.heap.push(Reverse((cost, n as u32)));
+                }
+            }
+        }
+        for &f in food { sc.wanted[f] = 0; }
         for f in food {
-            if far[*f] > if surfacing.contains(f) { FARTHEST_WORTH_SURFACING } else { FARTHEST_WORTH_A_MEAL } { continue; }
+            if sc.far[*f] > if surfacing.contains(f) { FARTHEST_WORTH_SURFACING } else { FARTHEST_WORTH_A_MEAL } { continue; }
             let mut i = *f;
-            while next[i] != u32::MAX {
-                let n = next[i] as usize;
-                flux[i] += 1.0;
+            while sc.next[i] != u32::MAX {
+                let n = sc.next[i] as usize;
+                sc.flux[i] += 1.0;
                 if let Some(s) = sum.as_mut() { *s.entry((i.min(n), i.max(n))).or_insert(0.0) += 1.0; }
                 i = n;
             }
         }
-        flux
+        &sc.flux
+    }
+}
+
+struct CarryScratch {
+    far: Vec<u32>,
+    next: Vec<u32>,
+    wanted: Vec<u8>,
+    flux: Vec<f32>,
+    touched: Vec<usize>,
+    heap: BinaryHeap<Reverse<(u32, u32)>>,
+}
+
+impl CarryScratch {
+    fn new() -> Self {
+        CarryScratch {
+            far: vec![u32::MAX; GN],
+            next: vec![u32::MAX; GN],
+            wanted: vec![0; GN],
+            flux: vec![0.0; GN],
+            touched: Vec::with_capacity(8192),
+            heap: BinaryHeap::with_capacity(8192),
+        }
     }
 }

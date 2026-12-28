@@ -11,7 +11,8 @@ pub struct Motion { looks: Vec<Vec<Vec<f32>>> }
 impl Motion {
     pub fn of(g: &Ground, life: &Life, wind: &Wind, secs: f32) -> Self {
         let many = (secs * LOOKS_PER_SECOND).ceil() as usize + 1;
-        let places = |look: usize| -> Vec<Vec<(f32, f32)>> { life.blown(g, wind, look as f32 / LOOKS_PER_SECOND).bodies.iter().map(|b| b.n.iter().map(|n| (n.x, n.y)).collect()).collect() };
+        let swings = life.swings(g, wind, (many + 1) as f32 / LOOKS_PER_SECOND);
+        let places = |look: usize| -> Vec<Vec<(f32, f32)>> { swings.at(look as f32 / LOOKS_PER_SECOND).bodies.iter().map(|b| b.n.iter().map(|n| (n.x, n.y)).collect()).collect() };
         let places = &places;
         let mut seen: Vec<(usize, Vec<Vec<(f32, f32)>>)> = std::thread::scope(|t| {
             let lanes: Vec<_> = (0..LANES).map(|lane| t.spawn(move || (lane..many + 1).step_by(LANES).map(|k| (k, places(k))).collect::<Vec<_>>())).collect();

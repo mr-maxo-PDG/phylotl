@@ -91,6 +91,17 @@ struct Spot { block: usize, x: f32, y: f32, up: (f32, f32), face: bool, on: Opti
 #[derive(Clone, Copy, Debug)]
 pub struct Sprig { pub x: f32, pub y: f32, pub up: (f32, f32), pub tall: f32, pub sort: usize, pub shape: usize, pub face: bool }
 
+pub const LARGEST_HEAD_CELLS: f32 = 1.5;
+
+impl Sprig {
+    pub fn place(&self, (x, y): (f32, f32), sway: f32) -> (f32, f32) {
+        let high = -y;
+        (self.x + self.tall * (-x * self.up.1 + high * self.up.0 + sway * high * high), self.y + self.tall * (x * self.up.0 + high * self.up.1))
+    }
+
+    pub fn head_cells(&self, sort: &Sort) -> f32 { (self.tall * sort.tip_over_tall).max(0.24).min(LARGEST_HEAD_CELLS) }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Shape { pub links: Vec<Link>, pub tips: Vec<(f32, f32, f32)> }
 
@@ -204,6 +215,12 @@ fn fed_by(g: &Ground, e: &Exit, sorts: &[Sort], rng: &mut Rng, sprigs: &mut Vec<
 }
 
 impl Small {
+    pub fn plant_of(&self, s: &Sprig) -> crate::brush::Plant {
+        const HARDNESS_OF_THE_STIFFEST_SMALL_PLANT: f32 = 0.5;
+        const STIFFEST_HABIT: f32 = 5.0;
+        crate::brush::Plant::of_sprig(s, &self.shapes[s.sort][s.shape], HARDNESS_OF_THE_STIFFEST_SMALL_PLANT * self.sorts[s.sort].habit.stiff / STIFFEST_HABIT)
+    }
+
     pub fn settle(g: &Ground, foliage: &[Foliage], (x0, y0): (usize, usize)) -> Self {
         let mut rng = Rng::new(g.seed ^ 0x510);
         let sorts = Sort::of_world(&mut rng);
@@ -250,14 +267,13 @@ impl Small {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{history::Canvas, land::Land, law::Rates};
 
-    fn grown(seed: u64) -> Ground { Ground::make(seed, &Rates::default(), Land::born(seed), &Canvas::make(seed)) }
+    fn grown(seed: u64) -> &'static Ground { crate::tests::plain_ground(seed) }
 
     #[test]
     fn small_life_covers_every_world_in_several_sorts() {
         for seed in [5, 28, 405, 521] {
-            let small = grown(seed).small;
+            let small = &grown(seed).small;
             let mut each = vec![0; small.sorts.len()];
             for s in &small.sprigs { each[s.sort] += 1; }
             assert!(small.sprigs.len() > 400 && each.iter().filter(|n| **n > 20).count() >= 3, "seed {seed}: {}", small.tell());
@@ -266,7 +282,7 @@ mod tests {
 
     #[test]
     fn neighbours_are_mostly_of_one_sort() {
-        let small = grown(405).small;
+        let small = &grown(405).small;
         let near = |a: &Sprig, b: &Sprig| (a.x - b.x).hypot(a.y - b.y) < 5.0;
         let (mut kin, mut all) = (0, 0);
         for a in small.sprigs.iter().step_by(17) { for b in small.sprigs.iter().filter(|b| near(a, b)) { all += 1; kin += usize::from(a.sort == b.sort); } }

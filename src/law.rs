@@ -4,13 +4,23 @@
 /// Conductance after one step of carrying `flux`. `decay` 0 = rock, which never heals.
 #[inline]
 pub fn adapt(k: f32, flux: f32, gain: f32, gamma: f32, decay: f32) -> f32 {
-    (k + gain * flux.max(0.0).powf(gamma) - decay * k).max(0.0)
+    let f = flux.max(0.0);
+    let driven = if f == 0.0 && gamma > 0.0 {
+        0.0
+    } else if gamma == 1.0 {
+        f
+    } else {
+        f.powf(gamma)
+    };
+    (k + gain * driven - decay * k).max(0.0)
 }
 
 /// `powi` may round differently from one build to the next, and one lost bit grows a different world.
 pub trait Powers { fn sq(self) -> Self; fn cube(self) -> Self; }
 impl Powers for f32 {
+    #[inline]
     fn sq(self) -> f32 { self * self }
+    #[inline]
     fn cube(self) -> f32 { self * self * self }
 }
 

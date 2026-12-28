@@ -1,5 +1,6 @@
 use crate::body::Life;
 use crate::ground::{at, Cell, Ground, H, N, W};
+use crate::homeward::{bent_home, there_and_back};
 use crate::law::adapt;
 use crate::organ::POD;
 use crate::rng::Rng;
@@ -12,6 +13,10 @@ const STEP_SECONDS: f32 = 1.0 / 30.0;
 const BIN_CELLS: usize = 24;
 const MOST_FLYERS: usize = 260;
 const STEPS_BEFORE_START: usize = 90;
+const MOST_BENT_OVER_ITS_WAY: f32 = 0.35;
+const FASTEST_DASH: f32 = 3.4;
+const SHARE_OF_THE_TIME_NEEDED_WHEN_IT_HEADS_BACK: f32 = 0.6;
+const SECONDS_TO_LAND_OR_LIFT_OFF: f32 = 0.4;
 
 #[derive(Clone, Debug)]
 pub struct Site { pub x: f32, pub y: f32, pub gives: [f32; 4], left: [f32; 4] }
@@ -31,7 +36,7 @@ pub struct Flock { pub sites: Vec<Site>, pub flyers: Vec<Flyer>, way: Vec<Vec<f3
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Seen { pub x: f32, pub y: f32, pub vx: f32, pub vy: f32, pub up: f32, pub s: f32 }
 
-pub struct Flight { frames: Vec<Vec<Seen>>, lead: usize, secs: f32, closed: bool }
+pub struct Flight { frames: Vec<Vec<Seen>> }
 
 pub fn wingbeat(s: f32, m: f32) -> f32 { 210.0 * (s * m / 0.03).powf(-0.78) }
 
@@ -124,9 +129,8 @@ impl Flock {
 
     pub fn fly(&self, g: &Ground, wind: &Wind, seed: u64, secs: f32, closed: bool) -> Flight {
         let m = metres_per_cell(g);
-        let lead = if closed { ((secs * 0.25).min(2.0) / STEP_SECONDS) as usize } else { 0 };
-        let count = (secs / STEP_SECONDS) as usize + 3;
-        let mut frames = vec![Vec::with_capacity(self.flyers.len()); lead + count];
+        let count = if closed { (secs / STEP_SECONDS).round().max(1.0) as usize + 1 } else { (secs / STEP_SECONDS) as usize + 3 };
+        let mut frames = vec![Vec::with_capacity(self.flyers.len()); count];
         for (n, f) in self.flyers.iter().enumerate() {
             let mut rng = Rng::new(seed ^ 0xF1E ^ (n as u64) << 20);
             let mut home = &self.sites[f.home];
@@ -136,8 +140,14 @@ impl Flock {
             let bold = rng.range(0.10, 0.45);
             let mut dash = 1.0f32;
             let (mut goal, mut turn, mut rest) = ((home.x, home.y), 0.0f32, if rng.unit() < 0.25 { rng.range(0.0, 5.0) } else { 0.0 });
-            for k in 0..STEPS_BEFORE_START + lead + count {
-                let sec = (k as f32 - (STEPS_BEFORE_START + lead) as f32) * STEP_SECONDS;
+            let mut flown: Vec<Seen> = Vec::with_capacity(count);
+            for k in 0..STEPS_BEFORE_START + count {
+                let sec = (k as f32 - STEPS_BEFORE_START as f32) * STEP_SECONDS;
+                let seconds_left = (STEPS_BEFORE_START + count - k) as f32 * STEP_SECONDS;
+                let start = flown.first().copied().filter(|_| closed);
+                let far_from = |s: &Seen| (s.x - p.x).hypot(s.y - p.y);
+                let heads_back = start.filter(|s| far_from(s) > SHARE_OF_THE_TIME_NEEDED_WHEN_IT_HEADS_BACK * 1.2 * top * seconds_left);
+                let lands = start.filter(|s| seconds_left < SECONDS_TO_LAND_OR_LIFT_OFF && far_from(s) < 1.0).map(|s| s.up < 0.5);
                 let i = at((p.x as usize).clamp(1, W - 2), (p.y as usize).clamp(1, H - 2));
                 let air = wind.at(p.x, sec) * (1.0 - g.shut[i]).max(0.0);
                 turn -= STEP_SECONDS;
@@ -150,7 +160,7 @@ impl Flock {
                         if let Some(s) = to.filter(|s| (s.x - p.x).hypot(s.y - p.y) < 160.0) { home = s; }
                     }
                     let off = rng.unit() < bold;
-                    dash = if off { rng.range(1.6, 3.4) } else { rng.range(0.25, 1.1) };
+                    dash = if off { rng.range(1.6, FASTEST_DASH) } else { rng.range(0.25, 1.1) };
                     if off { turn = rng.range(0.4, 1.8) * f.s.powf(0.25); }
                     let (a, d) = (rng.range(0.0, TAU), wide * if off { rng.range(2.5, 9.0) } else { rng.unit().sqrt() });
                     goal = (home.x + d * a.cos(), home.y + 0.75 * d * a.sin() - 0.25 * wide);
@@ -158,11 +168,12 @@ impl Flock {
                     if rest <= 0.0 && rng.unit() < 0.12 + 0.5 * blown { rest = rng.range(0.7, 7.0); }
                 }
                 rest -= STEP_SECONDS;
-                let down = rest > 0.0;
+                let down = lands.unwrap_or(rest > 0.0 && heads_back.is_none());
                 p.up += (if down { 0.0 } else { 1.0 } - p.up) * 0.25;
-                let (gx, gy) = (goal.0 - p.x, goal.1 - p.y);
+                let toward = heads_back.map_or(goal, |s| (s.x, s.y));
+                let (gx, gy) = (toward.0 - p.x, toward.1 - p.y);
                 let l = gx.hypot(gy).max(1.0);
-                let v = if down { 0.0 } else { 1.2 * top * dash * (l / wide).min(1.0) };
+                let v = if down { 0.0 } else if heads_back.is_some() { (l / seconds_left).min(1.2 * top * FASTEST_DASH) } else { 1.2 * top * dash * (l / wide).min(1.0) };
                 let want = (gx / l * v + if down { 0.0 } else { 0.25 * air / m }, gy / l * v);
                 let quick = (0.16 * f.s.powf(-0.3)).min(0.5);
                 let stray = if down { 0.0 } else { 0.10 * top };
@@ -171,28 +182,37 @@ impl Flock {
                 let (x, y) = (p.x + p.vx * STEP_SECONDS, p.y + p.vy * STEP_SECONDS);
                 let ok = x > 3.0 && y > 3.0 && x < W as f32 - 3.0 && y < H as f32 - 3.0 && g.cell[at(x as usize, y as usize)] == Cell::Air;
                 if ok { p.x = x; p.y = y; } else { p.vx *= -0.5; p.vy *= -0.5; turn = 0.0; }
-                if k >= STEPS_BEFORE_START { frames[k - STEPS_BEFORE_START].push(p); }
+                if k >= STEPS_BEFORE_START { flown.push(p); }
             }
+            if closed { end_where_it_began(&mut flown, g); }
+            for (frame, seen) in frames.iter_mut().zip(flown) { frame.push(seen); }
         }
-        Flight { frames, lead, secs, closed }
+        Flight { frames }
     }
 }
 
 impl Flight {
-    fn raw(&self, step: f32) -> Vec<Seen> {
-        let step = step.clamp(0.0, self.frames.len() as f32 - 1.01);
+    pub fn at(&self, sec: f32) -> Vec<Seen> {
+        let step = (sec / STEP_SECONDS).clamp(0.0, self.frames.len() as f32 - 1.01);
         let (k, f) = (step as usize, step.fract());
         self.frames[k].iter().zip(&self.frames[k + 1]).map(|(a, b)| blend(a, b, f)).collect()
     }
+}
 
-    pub fn at(&self, sec: f32) -> Vec<Seen> {
-        let step = sec / STEP_SECONDS + self.lead as f32;
-        let now = self.raw(step);
-        let w = if self.closed && self.lead > 0 { ((sec - self.secs) / STEP_SECONDS + self.lead as f32) / self.lead as f32 } else { 0.0 };
-        if w <= 0.0 { return now; }
-        let w = w.min(1.0);
-        now.iter().zip(&self.raw(step - self.secs / STEP_SECONDS)).map(|(a, b)| blend(a, b, w * w * (3.0 - 2.0 * w))).collect()
+fn end_where_it_began(flown: &mut [Seen], g: &Ground) {
+    let in_air = |(x, y): (f32, f32)| x >= 0.0 && y >= 0.0 && x < W as f32 && y < H as f32 && g.cell[at(x as usize, y as usize)] == Cell::Air;
+    let way: Vec<(f32, f32)> = flown.iter().map(|s| (s.x, s.y)).collect();
+    let last = flown.len() - 1;
+    if let Some(bent) = bent_home(&way, MOST_BENT_OVER_ITS_WAY, in_air) {
+        for (seen, spot) in flown.iter_mut().zip(bent) { (seen.x, seen.y) = spot; }
+    } else {
+        let back: Vec<Seen> = there_and_back(last, 12.0).into_iter().enumerate().map(|(k, step)| {
+            let seen = blend(&flown[step as usize], &flown[(step as usize + 1).min(last)], step.fract());
+            if 2 * k <= last { seen } else { Seen { vx: -seen.vx, vy: -seen.vy, ..seen } }
+        }).collect();
+        flown.copy_from_slice(&back);
     }
+    flown[last] = flown[0];
 }
 
 fn blend(a: &Seen, b: &Seen, t: f32) -> Seen {
