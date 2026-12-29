@@ -298,6 +298,26 @@ mod tests {
     }
 
     #[test]
+    fn a_plant_on_fallen_rubble_grows_from_nothing_and_never_springs_up_whole() {
+        const WHILE_ALL_STILL_GROW: f32 = 1.5;
+        const SECONDS_TO_GROW_UP: f32 = 2.5;
+        let (g, _) = finished(50);
+        let (s, broken) = dug_to_and_broken(50);
+        let broke_away = broken.broke_away_by(SECONDS);
+        let bloom = crate::bloom::Bloom::of(g, &broken.ground_at(g, s, SECONDS, &[]), s, broken.mouth, &broke_away);
+        let has_new_ground = |i: usize| !g.solid(i) || broke_away.contains(&i);
+        let place = |p: &crate::small::Sprig| (p.x.to_bits(), p.y.to_bits());
+        let grown: std::collections::BTreeMap<(u32, u32), f32> = bloom.at(1e3, &broke_away).iter().map(|p| (place(p), p.tall)).collect();
+        let sec = BREAKS_AT_SECOND + WHILE_ALL_STILL_GROW;
+        let lies: BTreeSet<usize> = broken.at(sec).rubble.iter().map(|b| b.0).collect();
+        assert!(g.small.sprigs.iter().any(|p| { let foot = crate::bloom::under(p); has_new_ground(foot) && lies.contains(&foot) }), "no rubble came to lie where a plant had been");
+        for p in bloom.at(WHILE_ALL_STILL_GROW, &broken.broke_away_by(sec)) {
+            if !has_new_ground(crate::bloom::under(&p)) { continue; }
+            assert!(p.tall <= 1.001 * grown[&place(&p)] * WHILE_ALL_STILL_GROW / SECONDS_TO_GROW_UP, "one stands {:.1} cells tall at once", p.tall);
+        }
+    }
+
+    #[test]
     fn what_was_asleep_gets_out_only_through_the_broken_wall() {
         const FRAMES: usize = 200;
         const WORLDS_WHERE_SLEEPERS_GROW_OUT: [u64; 3] = [7, 185, 361];
@@ -328,7 +348,7 @@ mod tests {
             let (s, broken) = dug_to_and_broken(seed);
             let change = |held: &Shut, broken: &Release| {
                 let opened = broken.ground_at(g, held, SECONDS, &[]);
-                let bloom = crate::bloom::Bloom::of(g, &opened, held, broken.mouth);
+                let bloom = crate::bloom::Bloom::of(g, &opened, held, broken.mouth, &broken.broke_away_by(SECONDS));
                 (broken.wall.len(), bloom.cells_grown(), crate::surge::Surge::of(g, held).cells_of_thread_still_lit(SECONDS - BREAKS_AT_SECOND))
             };
             let mut less = s.clone();

@@ -74,6 +74,14 @@ impl World {
         World { seed, rates, year, ground, life, elder, supply: canvas.supply, ticks: 0, tale }
     }
 
+    pub fn turn_the_weather(&mut self, land: Land) {
+        assert_eq!(land.gravity(), self.ground.land.gravity(), "the weather cannot turn a world's gravity");
+        let year = Climate::of(self.seed, &land);
+        self.rates.water_refill *= land.soil_refill() / self.ground.land.soil_refill();
+        self.ground.turn_to(land, year.year());
+        self.year = Some(year);
+    }
+
     pub fn rates_at(&self, tick: usize) -> Rates { rates_at(&self.rates, &self.year, tick) }
 
     pub fn step(&mut self) {
@@ -94,7 +102,7 @@ impl World {
         let mut wind = Wind::of(&ground, moment.wind_round_seconds * long / moment.seconds);
         let flight = flock.fly(&ground, &wind, self.seed, long, wind.round_seconds > 0.0);
         let joints = flow::join(&mut ground, &life);
-        let flow = Flow::of(&ground, &life, &joints);
+        let flow = Flow::in_a_round(&ground, &life, &joints, if wind.round_seconds > 0.0 { long } else { 0.0 });
         let shed = Shed::of(&ground, &life, &flow, &wind, self.seed, long);
         let sea = Sea::settle(&ground);
         ground.small.sprigs.retain(|s| !sea.buries(s.x, s.y));
@@ -169,8 +177,33 @@ impl Scene {
     #[cfg(feature = "default_look")]
     pub fn picture(&self, sec: f32) -> Picture {
         let mut picture = self.picture_of(&self.ground, &self.life.blown(&self.ground, &self.wind, sec), sec);
-        if let Some(leak) = &self.leak { leak.draw_leak(&self.ground, sec, &mut picture.pixels); }
+        if let Some(leak) = &self.leak { leak.draw_leak(&self.ground, sec, self.wind.round_seconds, &mut picture.pixels); }
         picture
+    }
+
+    pub const OLD_WOOD_BEHIND_A_HOLLOW: u8 = 31;
+
+    #[cfg(feature = "default_look")]
+    fn is_old_wood_behind_a_hollow(&self, what: crate::sheet::What, cell: usize) -> bool {
+        let middle = ((cell % W) as f32 + 0.5, (cell / W) as f32 + 0.5);
+        what == crate::sheet::What::Cave && crate::sheet::kind_of(&self.ground, draw::bed_of_the_wall_behind(&self.ground, middle)) == crate::sheet::What::Wood
+    }
+
+    #[cfg(not(feature = "default_look"))]
+    fn is_old_wood_behind_a_hollow(&self, _: crate::sheet::What, _: usize) -> bool { false }
+
+    pub fn what_is_where(&self) -> Picture {
+        const NO_BODY: usize = 0;
+        let posed = self.life.blown(&self.ground, &self.wind, 0.0);
+        let sheet = crate::sheet::Sheet::of(self, &posed, 0.0);
+        let pixels = (0..W * H).map(|cell| {
+            let p = crate::sheet::middle_of_cell(cell);
+            let body = sheet.body_at(p).map_or(NO_BODY, |nth| nth + 1);
+            let what = sheet.spots[p].what;
+            let kind = if self.is_old_wood_behind_a_hollow(what, cell) { Self::OLD_WOOD_BEHIND_A_HOLLOW } else { what as u8 };
+            [kind, (body >> 8) as u8, body as u8]
+        }).collect();
+        Picture { pixels, wide: W, high: H }
     }
 
     pub fn picture_in(&self, look: crate::look::Look, sec: f32) -> Picture {
@@ -207,4 +240,44 @@ pub struct Picture {
 
 impl Picture {
     pub fn png(&self) -> Vec<u8> { pixels::png(&self.pixels, self.wide, self.high, 1) }
+}
+
+#[cfg(all(test, feature = "default_look"))]
+mod tests {
+    use super::*;
+
+    const A_HAIR: f32 = 0.004;
+    const WORLD_WITH_A_SEALED_PLACE: u64 = 9;
+
+    fn pixels_changed(a: &Picture, b: &Picture) -> usize {
+        a.pixels.iter().zip(&b.pixels).filter(|(p, q)| (0..3).any(|k| p[k].abs_diff(q[k]) > 24)).count()
+    }
+
+    fn most_changed(a: &Picture, b: &Picture) -> Vec<((usize, usize), usize)> {
+        let (fine, mut tiles) = (a.wide / W, std::collections::BTreeMap::new());
+        for (i, (p, q)) in a.pixels.iter().zip(&b.pixels).enumerate() {
+            if (0..3).any(|k| p[k].abs_diff(q[k]) > 24) { *tiles.entry((i % a.wide / fine / 40 * 40, i / a.wide / fine / 40 * 40)).or_insert(0) += 1; }
+        }
+        let mut all: Vec<_> = tiles.into_iter().collect();
+        all.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        all.truncate(6);
+        all
+    }
+
+    #[test]
+    fn whatever_repeats_fits_a_round_of_eight_seconds_and_one_of_sixteen() {
+        const FEW: usize = 300;
+        const WHERE_A_BEAT_OF_THE_LEAK_STARTS: [f32; 2] = [1.0 / 3.0, 1.0 / 5.0];
+        let mut grown = World::grow(&Recipe::of_seed(WORLD_WITH_A_SEALED_PLACE));
+        for _ in 0..60 { grown.step(); }
+        for round in [8.0, 16.0] {
+            let scene = grown.scene(&Moment { wind_round_seconds: round, seconds: round, each_walks_its_own_round: true, ..Moment::default() });
+            let round = scene.wind.round_seconds;
+            assert!(scene.leak.is_some(), "this world has no leak to test");
+            let a_hair_before = |sec: f32| pixels_changed(&scene.picture(sec - A_HAIR), &scene.picture(sec.rem_euclid(round)));
+            let within = [0.23, 0.41, 0.83, WHERE_A_BEAT_OF_THE_LEAK_STARTS[0], WHERE_A_BEAT_OF_THE_LEAK_STARTS[1]].map(|share| a_hair_before(share * round)).into_iter().max().unwrap_or(0);
+            let at_the_end = a_hair_before(round);
+            assert!(at_the_end <= 2 * within + FEW, "in {round} s: {at_the_end} pixels jump at the end, {within} inside the round, most in {:?}", most_changed(&scene.picture(round - A_HAIR), &scene.picture(0.0)));
+        }
+    }
 }

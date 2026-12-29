@@ -12,7 +12,7 @@ pub fn film_the_break(grown: &World, scene: &Scene, breaks_at: f32, secs: f32, m
     let opened = release.ground_at(g, &s, secs, &[]);
     let fed = body::food_run_out(&opened, &s, release.mouth);
     let awake = asleep.woken(&fed, secs).walkers();
-    let bloom = bloom::Bloom::of(g, &opened, &s, release.mouth);
+    let bloom = bloom::Bloom::of(g, &opened, &s, release.mouth, &release.broke_away_by(secs));
     let growing = asleep.grown_free(&opened, &s, release.mouth, &grown.rates_at(0), ((secs - breaks_at).max(0.0) * release::FRAMES_PER_SECOND as f32) as usize + 1);
     let surge = surge::Surge::of(g, &s);
     println!("seed {seed}: small plants grew {:.0} cells, {:.0} cells of thread still lit at the end", bloom.cells_grown(), surge.cells_of_thread_still_lit(secs - breaks_at));
@@ -30,9 +30,9 @@ pub fn film_the_break(grown: &World, scene: &Scene, breaks_at: f32, secs: f32, m
         let still = release.ground_at(g, s, *sec, &[]);
         let held = if *sec < breaks_at { asleep.blown(&still, wind, 0.0) } else { let since = sec - breaks_at; growing[((since * release::FRAMES_PER_SECOND as f32) as usize).min(growing.len() - 1)].blown(&still, wind, *sec).beside(awake.blown(&still, wind, since)) };
         let (mut now, m, frame) = (release.ground_at(g, s, *sec, &held.light_they_make(&still, waking).iter().zip(surge.lamps(g, sec - breaks_at)).map(|(a, b)| a + b).collect::<Vec<_>>()), release.at(*sec), (sec * release::FRAMES_PER_SECOND as f32).round() as usize);
-        if *sec >= breaks_at { now.small.sprigs = bloom.at(sec - breaks_at); }
+        if *sec >= breaks_at { now.small.sprigs = bloom.at(sec - breaks_at, &release.broke_away_by(*sec)); }
         let mut px = scene.picture_of(&now, &life.blown(g, wind, *sec).beside(held), *sec).pixels;
-        if *sec < breaks_at { surge.draw_leak(&now, *sec, &mut px); } else { surge.draw(&now, sec - breaks_at, &mut px); }
+        if *sec < breaks_at { surge.draw_leak(&now, *sec, 0.0, &mut px); } else { surge.draw(&now, sec - breaks_at, &mut px); }
         release::draw_light(&now, m, &mut px);
         release::draw_dust(&now, m, &mut px);
         release::shake(m, person, frame, &mut px);

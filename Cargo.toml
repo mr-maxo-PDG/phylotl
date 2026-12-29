@@ -20,3 +20,7 @@ opt-level = 2
 [features]
 default = ["default_look"]
 default_look = []
+
+[[example]]
+name = "grow"
+required-features = ["default_look"]

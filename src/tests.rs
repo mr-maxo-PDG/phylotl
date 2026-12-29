@@ -628,3 +628,27 @@ fn soft_bodies_roam_and_stiff_bodies_stand() {
     assert!(soft.0 > 3.0 * stiff.0, "hub steps per node: soft {} stiff {}", soft.0, stiff.0);
     assert!(stiff.1 > 5.0 * soft.1.max(1.0), "free-standing run: soft {} stiff {}", soft.1, stiff.1);
 }
+
+fn grown_a_little() -> crate::World {
+    let mut w = crate::World::grow(&crate::Recipe::of_seed(405));
+    for _ in 0..10 { w.step(); }
+    w
+}
+
+#[test]
+fn weather_that_turns_to_what_it_was_changes_nothing() {
+    let (mut turned, mut left_alone) = (grown_a_little(), grown_a_little());
+    turned.turn_the_weather(turned.ground.land);
+    for w in [&mut turned, &mut left_alone] { for _ in 0..10 { w.step(); } }
+    let held = |w: &crate::World| w.life.bodies.iter().map(|b| (b.alive, b.count, b.store)).collect::<Vec<_>>();
+    assert!(turned.ground.water_cap == left_alone.ground.water_cap && held(&turned) == held(&left_alone));
+}
+
+#[test]
+fn a_drier_sky_keeps_the_land_and_everyone_on_it_and_holds_less_water_in_the_soil() {
+    let mut w = grown_a_little();
+    let (land, wood, living, water) = (w.ground.cell.clone(), w.ground.limbs.len(), w.life.bodies.iter().map(|b| (b.alive, b.count)).collect::<Vec<_>>(), w.ground.water_cap.iter().sum::<f32>());
+    w.turn_the_weather(land::Land { wet: 0.0, ..w.ground.land });
+    assert!(w.ground.cell == land && w.ground.limbs.len() == wood && w.life.bodies.iter().map(|b| (b.alive, b.count)).collect::<Vec<_>>() == living);
+    assert!(w.ground.water_cap.iter().sum::<f32>() < water);
+}

@@ -4,7 +4,7 @@ use crate::law::Powers;
 use crate::net::Foot;
 use crate::rng::hash;
 use crate::stand::lives_on_light;
-use crate::vessel::{beat_that_fits, swing_left, Run, Streams, Through, Tree, Vessel, Web};
+use crate::vessel::{beat_in_a_round, beat_that_fits, swing_left, Run, Streams, Through, Tree, Vessel, Web};
 use std::collections::BTreeMap;
 
 const GOLDEN_SHARE_OF_A_BEAT: f32 = 0.618_034;
@@ -170,7 +170,9 @@ impl Living {
 }
 
 impl Flow {
-    pub fn of(g: &Ground, life: &Life, joints: &[Joint]) -> Self {
+    pub fn of(g: &Ground, life: &Life, joints: &[Joint]) -> Self { Self::in_a_round(g, life, joints, 0.0) }
+
+    pub fn in_a_round(g: &Ground, life: &Life, joints: &[Joint], round_seconds: f32) -> Self {
         let mut living = vec![];
         let mut meets: BTreeMap<usize, Vec<&Joint>> = BTreeMap::new();
         for j in joints { if let Whose::Body(i) = j.whose { meets.entry(i).or_default().push(j); } }
@@ -187,7 +189,7 @@ impl Flow {
         let guests = living.len();
         for kind in 0..g.net.kinds.len() { living.push(Self::net(g, kind, joints, &living[..guests])); }
         let mut flow = Flow { living, ends: BTreeMap::new() };
-        flow.keep_time(g.seed, joints, guests);
+        flow.keep_time(g.seed, joints, guests, round_seconds);
         flow.cross_over(joints);
         if let Some(w) = flow.living.iter().position(|l| l.whose == Whose::Wood) { for n in 0..flow.living[w].web.at.len() { flow.ends.insert(key(flow.living[w].web.at[n]), (w, n)); } }
         flow
@@ -213,9 +215,12 @@ impl Flow {
         Living::laid(Whose::Net(kind), laid.web)
     }
 
-    fn keep_time(&mut self, seed: u64, joints: &[Joint], guests: usize) {
+    fn keep_time(&mut self, seed: u64, joints: &[Joint], guests: usize, round_seconds: f32) {
         let first = hash(seed ^ 0xF10, 0, 0);
-        for (n, t) in self.living.iter_mut().rev().flat_map(|l| &mut l.streams.trees).filter(|t| t.made > 0.0).enumerate() { t.lead = (first + n as f32 * GOLDEN_SHARE_OF_A_BEAT).fract(); }
+        for (n, t) in self.living.iter_mut().rev().flat_map(|l| &mut l.streams.trees).filter(|t| t.made > 0.0).enumerate() {
+            t.lead = (first + n as f32 * GOLDEN_SHARE_OF_A_BEAT).fract();
+            t.beat_seconds = beat_in_a_round(t.beat_seconds, round_seconds);
+        }
         let (bodies, nets) = self.living.split_at_mut(guests);
         let mut strongest: BTreeMap<(usize, usize), (f32, &Joint)> = BTreeMap::new();
         for j in joints {
@@ -233,7 +238,7 @@ impl Flow {
             let passes = host.streams.seconds[n] - theirs.lead * theirs.beat_seconds;
             let at_the_joint = bodies[who].streams.seconds[j.node];
             let own = &mut bodies[who].streams.trees[tree];
-            own.beat_seconds = beat_that_fits(own.beat_seconds, theirs.beat_seconds);
+            own.beat_seconds = beat_that_fits(own.beat_seconds, theirs.beat_seconds, round_seconds);
             own.lead = (at_the_joint - passes) / own.beat_seconds;
         }
     }
@@ -366,6 +371,20 @@ pub mod tests {
     }
 
     fn beats_at_all(flow: &Flow, l: usize, n: usize) -> bool { let s = &flow.living[l].streams; s.trees.get(s.tree_of[n]).is_some_and(|t| t.made > 0.0 && !t.runs.is_empty()) }
+
+    #[test]
+    fn every_beat_of_a_tree_stands_where_it_stood_when_the_round_starts_over() {
+        let mut beating = 0;
+        for (seed, (g, life, joints, _)) in crate::tests::in_many_worlds(4, world) { for round in [8.0f32, 16.0] {
+            let flow = Flow::in_a_round(g, life, joints, round);
+            for t in flow.living.iter().flat_map(|l| &l.streams.trees).filter(|t| t.made > 0.0 && !t.runs.is_empty()) {
+                let beats = round / t.beat_seconds;
+                assert!(beats > 0.5 && (beats - beats.round()).abs() < 1e-3 * beats, "world {seed}: {beats} beats in {round} s");
+                beating += 1;
+            }
+        } }
+        assert!(beating > 40, "{beating} trees that beat");
+    }
 
     #[test]
     fn a_meal_leaves_the_body_as_it_enters_the_network() {

@@ -1,4 +1,31 @@
 //! Neutral proof view. Every mark is read off a field, a bed or a node; a cartridge would replace this whole file.
+//!
+//! Sections, by line:
+//!   55  colour mixing and lit colour
+//!   71  sunlight through leaves and stems
+//!   97  what counts as a hollow, and where a wall shows behind the open
+//!  112  bounced light and blur
+//!  129  rock faces, and the wall seen behind a hollow
+//!  294  soil
+//!  327  sky, far land, stars and clouds
+//!  421  floating ice and lying snow
+//!  485  crystal
+//!  538  the whole picture, in the order things are laid on it
+//!  733  order from far to near, picture windows, dots
+//!  772  thread-body
+//!  873  light that living things give off
+//!  952  flyers and falling leaves
+//! 1031  far wood behind, and the near bank in front
+//! 1087  fossils
+//! 1121  pigments and caps
+//! 1159  turf
+//! 1181  bodies cut open: organs and the plate
+//! 1299  skin, outlines, webs and shoots
+//! 1400  proof sheets of growth and shape
+//! 1461  eyes and other senses
+//! 1552  limbs and tissue
+//! 1653  leaves and hairs
+//! 1714  tests
 use crate::body::Form;
 use crate::rng::Rng;
 use crate::growth::{self, Habit};
@@ -68,11 +95,16 @@ fn sunlight(g: &Ground, life: &Life) -> Vec<f32> {
 }
 
 const WHOLLY_SHUT_IN: f32 = 0.97;
+const WHOLLY_OPEN: f32 = 1.0 - WHOLLY_SHUT_IN;
 
 fn shut_in(g: &Ground, near: &[(usize, f32); 4], x: f32, y: f32) -> bool {
     let ragged = 0.5 * (fbm(g.seed ^ 82, x / 14.0, y / 14.0) - 0.5) + 1.1 * (fbm(g.seed ^ 83, x / 75.0, y / 75.0) - 0.5);
     let shut = mean(&g.shut, near);
     shut > WHOLLY_SHUT_IN || shut + ragged > 0.5
+}
+
+fn wall_shows_behind(g: &Ground, near: &[(usize, f32); 4], x: f32, y: f32) -> bool {
+    mean(&g.shut, near) >= WHOLLY_OPEN && shut_in(g, near, x, y)
 }
 
 
@@ -119,6 +151,13 @@ fn seen_aside(g: &Ground, (x, y): (f32, f32), (dx, dy): (f32, f32)) -> (f32, f32
     let there = (aside(x, dx, W), aside(y, dy, H));
     let stands_in_front = |(x, y): (f32, f32)| around(x + 0.5, y + 0.5).into_iter().chain(around(x - 0.5, y - 0.5)).any(|(i, _)| g.solid(i) && matches!(g.matter(i).made, Made::Crystal | Made::Frozen));
     if stands_in_front(there) && g.open(at((x as usize).min(W - 1), (y as usize).min(H - 1))) { (x, y) } else { there }
+}
+
+const WALL_BEHIND_A_CAVE: (f32, f32) = (7.0, -3.0);
+
+pub fn bed_of_the_wall_behind(g: &Ground, from: (f32, f32)) -> u16 {
+    let (x, y) = seen_aside(g, from, WALL_BEHIND_A_CAVE);
+    g.bed[at((x as usize).min(W - 1), (y as usize).min(H - 1))]
 }
 
 fn face_aside(g: &Ground, from: (f32, f32), off: (f32, f32)) -> Face { let (x, y) = seen_aside(g, from, off); face(g, x, y) }
@@ -582,7 +621,7 @@ pub fn render_and_tell_covered(g: &Ground, life: &Life, elder: &Life, push: &dyn
             o[p] = lerp(c, shine(g, lerp([128., 118., 92.], [84., 98., 52.], l * 2.4), 0.3 + 0.7 * l, s * (0.6 + turn)), patchy);
         } else if water > part[0] {
             let up = deep[near] + y.fract();
-            let shut = f32::from(shut_in(g, &q, x, y));
+            let shut = f32::from(wall_shows_behind(g, &q, x, y));
             // Water has a colour of its own that thickens with depth; the far side of it is only more water.
             let (pale, dark) = (g.waters.pale, g.waters.dark);
             let sink = 1.0 - (-up / 58.0).exp();
@@ -600,9 +639,9 @@ pub fn render_and_tell_covered(g: &Ground, life: &Life, elder: &Life, push: &dyn
             let skin = noise(g.seed ^ 97, x / 7.0, 0.0);
             let top = deep[near] < 1.0;
             o[p] = if top && y.fract() < 0.22 + 0.3 * skin { lerp(c, lerp(sky(g, x, 70.0), [236., 240., 232.], 0.35), (0.35 + 0.5 * l) * (0.4 + 0.8 * skin)) } else if up < 5.0 { lerp(c, pale, 0.30 * (1.0 - up / 5.0) * l) } else { c };
-        } else if shut_in(g, &q, x, y) {
+        } else if wall_shows_behind(g, &q, x, y) {
             // The wall behind a cave is the same beds one slice back, in the cave's own shade.
-            let f = face_aside(g, (x, y), (7.0, -3.0));
+            let f = face_aside(g, (x, y), WALL_BEHIND_A_CAVE);
             let shut = mean(&bulk, &around(x, y - 1.5));
             let k = (0.34 + 0.62 * l) * (1.0 - 0.24 * shut) * (1.0 + f.relief * 0.9);
             o[p] = lerp(shine(g, f.tone, k * 1.05, 0.10 * k + 0.5 * mean(&warm, &q)), mul([46., 60., 82.], 0.30 + 0.8 * l), 0.36);
@@ -1674,6 +1713,28 @@ fn fringe(v: &View, g: &Ground, b: &Body, bi: usize, glow: &[f32], sun: &[f32], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn open_places_show_no_wall_and_the_edges_of_hollows_stay(seed: u64, inside: Cell) {
+        let g = crate::tests::plain_ground(seed);
+        let (mut at_the_edge_of_a_hollow, mut raggedness_alone_would_paint) = (0, 0);
+        for i in (0..N).filter(|i| g.cell[*i] == inside) {
+            let (x, y) = ((i % W) as f32 + 0.5, (i / W) as f32 + 0.5);
+            let near = around(x, y);
+            let (open, shows) = (mean(&g.shut, &near) < WHOLLY_OPEN, wall_shows_behind(g, &near, x, y));
+            assert!(!(open && shows), "a wall hangs in the open at {x}, {y}");
+            assert!(open || shows == shut_in(g, &near, x, y), "a hollow's edge moved at {x}, {y}");
+            raggedness_alone_would_paint += usize::from(open && shut_in(g, &near, x, y));
+            at_the_edge_of_a_hollow += usize::from(!open && shows && mean(&g.shut, &near) < WHOLLY_SHUT_IN);
+        }
+        assert!(at_the_edge_of_a_hollow > 0, "world {seed} holds no hollow to look at");
+        assert!(raggedness_alone_would_paint > 0, "world {seed} no longer tries the rule");
+    }
+
+    #[test]
+    fn no_wall_hangs_in_wholly_open_air_and_the_edges_of_hollows_stay_as_they_were() { open_places_show_no_wall_and_the_edges_of_hollows_stay(7, Cell::Air); }
+
+    #[test]
+    fn no_wall_hangs_in_wholly_open_water_and_the_edges_of_drowned_hollows_stay_as_they_were() { open_places_show_no_wall_and_the_edges_of_hollows_stay(8, Cell::Water); }
 
     struct Order { plants: Vec<usize>, fish: Vec<usize>, silt: usize, bodies: Vec<usize> }
 

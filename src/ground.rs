@@ -413,24 +413,33 @@ impl Ground {
         }
     }
 
-    fn wet(&mut self) {
+    fn soaked_by(&self, rain: f32) -> Vec<f32> {
         let share = W as f32 / 6.0;
-        for i in 0..N {
-            self.water_cap[i] = match self.cell[i] {
-                // Clay holds what falls on it and sand lets it go.
-                Cell::Loose => (0.22 + 0.45 * self.land.wet + 0.35 * self.matter(i).mix[3] - 0.25 * self.matter(i).leak).clamp(0.10, 0.9),
-                Cell::Rock if self.k[i] > 0.03 => 0.25 + 0.75 * (self.flux[i] * share).min(1.0),
-                _ => 0.0,
-            };
-        }
+        let mut held: Vec<f32> = (0..N).map(|i| match self.cell[i] {
+            // Clay holds what falls on it and sand lets it go.
+            Cell::Loose => (0.22 + 0.45 * rain + 0.35 * self.matter(i).mix[3] - 0.25 * self.matter(i).leak).clamp(0.10, 0.9),
+            Cell::Rock if self.k[i] > 0.03 => 0.25 + 0.75 * (self.flux[i] * share).min(1.0),
+            _ => 0.0,
+        }).collect();
         for _ in 0..14 {
-            let c = self.water_cap.clone();
+            let c = held.clone();
             for i in W..N - W {
                 if self.cell[i] != Cell::Loose { continue; }
                 let n = [i - 1, i + 1, i - W, i + W].iter().map(|n| if self.cell[*n] == Cell::Water { 1.0 } else { c[*n] }).fold(0.0, f32::max);
-                self.water_cap[i] = c[i].max(n * 0.95);
+                held[i] = c[i].max(n * 0.95);
             }
         }
+        held
+    }
+
+    pub fn turn_to(&mut self, land: Land, year: crate::warmth::Year) {
+        let (before, after) = (self.soaked_by(self.land.wet), self.soaked_by(land.wet));
+        for i in 0..N { self.water_cap[i] = (self.water_cap[i] + (after[i] - before[i])).max(0.0); }
+        (self.land, self.year) = (land, Some(year));
+    }
+
+    fn wet(&mut self) {
+        self.water_cap = self.soaked_by(self.land.wet);
         // Bare cave rock is fed by what seeps and drops onto it.
         for i in W..N - W {
             if self.cell[i] == Cell::Rock && ((self.under[i - W] && self.open(i - W)) || (self.under[i + W] && self.open(i + W))) {

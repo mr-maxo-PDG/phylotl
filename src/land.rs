@@ -25,6 +25,8 @@ land! {
 }
 
 impl Land {
+    pub fn soil_refill(&self) -> f32 { 0.6 + 0.8 * self.wet }
+
     pub fn gravity(&self) -> f32 { 0.5 + self.pull }
 
     /// The world's share in the rates everything else runs at.
@@ -32,7 +34,7 @@ impl Land {
         let p = self.gravity();
         r.stand /= p;
         r.load *= p;
-        r.water_refill *= 0.6 + 0.8 * self.wet;
+        r.water_refill *= self.soil_refill();
     }
 
     pub fn sun(&self) -> [f32; 3] { three(self.star, [1.12, 0.62, 0.40], [1.02, 0.88, 0.58], [0.74, 0.86, 1.06]) }

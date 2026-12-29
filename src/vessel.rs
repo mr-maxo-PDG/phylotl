@@ -54,8 +54,16 @@ pub fn swing_left(cells_a_beat_travels: f32) -> f32 {
     far / (1.0 + far)
 }
 
-pub fn beat_that_fits(own: f32, host: f32) -> f32 {
-    if own <= host { host / (host / own).round() } else { host * (own / host).round() }
+pub fn beat_in_a_round(own: f32, round_seconds: f32) -> f32 {
+    if round_seconds > 0.0 { round_seconds / (round_seconds / own).round().max(1.0) } else { own }
+}
+
+pub fn beat_that_fits(own: f32, host: f32, round_seconds: f32) -> f32 {
+    if own <= host { return host / (host / own).round(); }
+    if round_seconds <= 0.0 { return host * (own / host).round(); }
+    let beats_of_the_host = (round_seconds / host).round().max(1.0) as usize;
+    let off = |many: &usize| (*many as f32 * host / own).ln().abs();
+    host * (1..=beats_of_the_host).filter(|many| beats_of_the_host % many == 0).min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or(1) as f32
 }
 
 impl Web {
@@ -195,7 +203,35 @@ mod tests {
 
     #[test]
     fn beats_of_joined_trees_always_divide() {
-        for host in [0.5f32, 2.3, 7.0, 31.0] { for own in [0.4f32, 0.9, 3.1, 12.0, 40.0] { let many = beat_that_fits(own, host) / host; let whole = many.max(1.0 / many); assert!((whole - whole.round()).abs() < 1e-3, "{own} on {host} gave {many}"); } }
+        for host in [0.5f32, 2.3, 7.0, 31.0] { for own in [0.4f32, 0.9, 3.1, 12.0, 40.0] { let many = beat_that_fits(own, host, 0.0) / host; let whole = many.max(1.0 / many); assert!((whole - whole.round()).abs() < 1e-3, "{own} on {host} gave {many}"); } }
+    }
+
+    fn times_in(round: f32, beat: f32) -> f32 { round / beat }
+
+    fn is_whole(many: f32) -> bool { many > 0.5 && (many - many.round()).abs() < 1e-3 * many }
+
+    #[test]
+    fn a_beat_fits_a_round_a_whole_number_of_times_and_stays_near_its_own_length() {
+        for round in [8.0f32, 20.0] { for own in [0.3f32, 0.9, 1.7, 3.1] {
+            let beat = beat_in_a_round(own, round);
+            assert!(is_whole(times_in(round, beat)), "{own} in {round} gave {beat}");
+            assert!((beat / own).ln().abs() < 0.30, "{own} became {beat}");
+        } }
+    }
+
+    #[test]
+    fn a_guest_faster_or_slower_than_its_host_closes_the_same_round() {
+        for round in [8.0f32, 20.0] { for host in [0.4f32, 1.1, 2.6, 7.0] { for own in [0.3f32, 0.9, 3.1, 12.0, 40.0] {
+            let host = beat_in_a_round(host, round);
+            let guest = beat_that_fits(own, host, round);
+            assert!(is_whole(times_in(round, guest)), "{own} on {host} in {round} gave {guest}");
+            assert!(is_whole((guest / host).max(host / guest)), "{own} on {host} gave {guest}");
+        } } }
+    }
+
+    #[test]
+    fn without_a_round_a_beat_keeps_its_own_length() {
+        for own in [0.3f32, 2.7, 31.0] { assert_eq!(beat_in_a_round(own, 0.0), own); }
     }
 
     #[test]

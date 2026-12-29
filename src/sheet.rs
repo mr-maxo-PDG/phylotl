@@ -43,9 +43,24 @@ pub struct Bed { pub bed: u16, pub lay: f32, pub along: f32 }
 
 pub struct Backdrop { spots: Vec<Spot>, pub beds: Vec<Bed>, pub light: Vec<f32> }
 
-pub struct Sheet<'a> { pub spots: Vec<Spot>, pub still: &'a Backdrop }
+pub struct Sheet<'a> { pub spots: Vec<Spot>, pub still: &'a Backdrop, borne: Vec<Borne> }
+
+struct Borne { first_piece: u32, by: Option<usize> }
+
+impl Sheet<'_> {
+    pub fn body_at(&self, p: usize) -> Option<usize> {
+        let spot = &self.spots[p];
+        match spot.what {
+            What::Limb | What::Heart => Some((spot.piece >> 12) as usize),
+            What::Leaf => self.borne[..self.borne.partition_point(|b| b.first_piece <= spot.piece)].last()?.by,
+            _ => None,
+        }
+    }
+}
 
 pub fn place_of(p: usize) -> (f32, f32) { (((p % WIDE) as f32 + 0.5) / POINTS_PER_CELL as f32, ((p / WIDE) as f32 + 0.5) / POINTS_PER_CELL as f32) }
+
+pub fn middle_of_cell(cell: usize) -> usize { (cell / W * POINTS_PER_CELL + POINTS_PER_CELL / 2) * WIDE + cell % W * POINTS_PER_CELL + POINTS_PER_CELL / 2 }
 
 pub fn cell_of(x: f32, y: f32) -> usize { at((x.max(0.0) as usize).min(W - 1), (y.max(0.0) as usize).min(H - 1)) }
 
@@ -392,7 +407,7 @@ fn backdrop_spots_and_beds(g: &Ground) -> (Vec<Spot>, Vec<Bed>) {
     (spots, beds)
 }
 
-struct Pen<'a> { g: &'a Ground, o: &'a mut [Spot], next: u32 }
+struct Pen<'a> { g: &'a Ground, o: &'a mut [Spot], next: u32, borne: Vec<Borne> }
 
 type On<'a> = &'a dyn Fn(&Spot) -> bool;
 const ANYTHING: On = &|_| true;
@@ -491,6 +506,12 @@ impl Pen<'_> {
     }
 
     fn leaves_of(&mut self, b: &Body, nth: usize, side: i64) {
+        self.borne.push(Borne { first_piece: self.next + 1, by: Some(nth) });
+        self.each_leaf_of(b, nth, side);
+        self.borne.push(Borne { first_piece: self.next + 1, by: None });
+    }
+
+    fn each_leaf_of(&mut self, b: &Body, nth: usize, side: i64) {
         let g = self.g;
         for (ni, n) in b.n.iter().enumerate().filter(|(_, n)| n.alive && n.fringe > 0.06 && n.air) {
             if b.t.taste >= 0.62 || n.light <= n.dead || n.light <= 0.004 || !crate::stand::bears_blades(b, n) { continue; }
@@ -585,7 +606,7 @@ impl<'a> Sheet<'a> {
         let g = &scene.ground;
         let still = scene.backdrop.get_or_init(|| Backdrop::of(g));
         let mut spots = still.spots.clone();
-        let mut pen = Pen { g, o: &mut spots, next: 0 };
+        let mut pen = Pen { g, o: &mut spots, next: 0, borne: vec![] };
         let given = Now { brush: &scene.wind.brush, sec };
         lights_of_the_night(&mut pen);
         for (n, b) in scene.far.bodies.iter().enumerate().filter(|(_, b)| b.alive && b.t.stiff > 0.3) { pen.body(b, n, true); }
@@ -605,7 +626,8 @@ impl<'a> Sheet<'a> {
         passing(&mut pen, scene, sec);
         meals(&mut pen, scene, posed, sec);
         falling(&mut pen, scene, sec);
-        Sheet { spots, still }
+        let borne = pen.borne;
+        Sheet { spots, still, borne }
     }
 }
 
@@ -966,5 +988,29 @@ mod tests {
     #[test]
     fn deeper_snow_covers_more() {
         assert!(many(&in_winter(160.0, 0.0), What::Drift) > many(&in_winter(40.0, 0.0), What::Drift));
+    }
+
+    #[test]
+    fn a_picture_says_which_body_is_at_a_point() {
+        let mut grown = crate::World::grow(&crate::Recipe::of_seed(405));
+        for _ in 0..40 { grown.step(); }
+        let scene = grown.scene(&crate::Moment::default());
+        let sheet = Sheet::of(&scene, &scene.life.blown(&scene.ground, &scene.wind, 0.0), 0.0);
+        let named = (0..WIDE * HIGH).filter_map(|p| sheet.body_at(p)).collect::<std::collections::BTreeSet<_>>();
+        assert!(named.len() > 5, "{} bodies in sight", named.len());
+        assert!(named.iter().all(|nth| scene.life.bodies[*nth].alive));
+    }
+
+    #[test]
+    #[cfg(feature = "default_look")]
+    fn a_map_tells_a_hollow_backed_by_old_wood_from_one_backed_by_rock() {
+        let scene = crate::World::grow(&crate::Recipe::of_seed(405)).scene(&crate::Moment::default());
+        let sheet = Sheet::of(&scene, &scene.life.blown(&scene.ground, &scene.wind, 0.0), 0.0);
+        let told = scene.what_is_where().pixels;
+        let wood = crate::world::Scene::OLD_WOOD_BEHIND_A_HOLLOW;
+        let count = |kind: u8| told.iter().filter(|t| t[0] == kind).count();
+        assert!(count(wood) > 20_000, "{} cells of wood behind hollows", count(wood));
+        assert!(count(What::Cave as u8) > 2_000, "{} cells of other hollows", count(What::Cave as u8));
+        assert!((0..W * H).filter(|cell| told[*cell][0] == wood).all(|cell| sheet.spots[middle_of_cell(cell)].what == What::Cave));
     }
 }

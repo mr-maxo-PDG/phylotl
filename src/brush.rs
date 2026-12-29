@@ -100,6 +100,47 @@ pub fn bent(at: &[Point], from: &[usize], own_turn: &[f32]) -> (Vec<Point>, Vec<
     (to, turn)
 }
 
+const MOST_ROUNDS_TO_SETTLE: usize = 6;
+const SAME_TURN: f32 = 1e-3;
+
+struct Swinging<'a> { plant: &'a Plant, soft: Vec<f32>, metres: f32, widest: f32, own: f32, turn: Vec<f32>, speed: Vec<f32> }
+
+impl<'a> Swinging<'a> {
+    const STEP: f32 = 1.0 / LOOKS_PER_SECOND;
+
+    fn still(plant: &'a Plant, metres: f32, widest: f32) -> Self {
+        let none = vec![0.0f32; plant.at.len()];
+        Swinging { plant, soft: plant.turn_for_each_push(metres), metres, widest, own: TAU * plant.swings_per_second(metres), turn: none.clone(), speed: none }
+    }
+
+    fn swings_back(&mut self) {
+        let (own, step) = (self.own, Self::STEP);
+        let holds = 1.0 + 2.0 * SHARE_OF_CRITICAL_BRAKING * own * step + (own * step).sq();
+        for i in 1..self.turn.len() {
+            self.speed[i] = (self.speed[i] - own.sq() * step * self.turn[i]) / holds;
+            self.turn[i] += self.speed[i] * step;
+        }
+    }
+
+    fn gives_way_to(&mut self, bodies: &[&Mover], stood: &[Point]) -> bool {
+        let was = self.turn.clone();
+        if !give_way(self.plant, stood, &self.soft, bodies, self.metres, &mut self.turn) { return false; }
+        carried_no_farther_than(SLIPS_ROUND_A_BODY_WHEN_CARRIED_THIS_MANY_HALF_WIDTHS * self.widest, self.plant, &mut self.turn);
+        for i in 1..self.turn.len() { self.speed[i] = slowed_by(self.speed[i], (self.turn[i] - was[i]) / Self::STEP); }
+        true
+    }
+}
+
+fn farthest_apart(a: &[f32], b: &[f32]) -> f32 { a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) }
+
+fn end_where_it_began(looks: &mut [Vec<f32>], one_look_past_the_end: &[f32]) {
+    let many = looks.len() as f32;
+    let left_over: Vec<f32> = one_look_past_the_end.iter().zip(&looks[0]).map(|(end, first)| end - first).collect();
+    for (k, look) in looks.iter_mut().enumerate() {
+        for (turn, left) in look.iter_mut().zip(&left_over) { *turn -= left * k as f32 / many; }
+    }
+}
+
 struct Meeting { child: usize, along: f32, spot: Point, depth: f32, way: Point }
 
 fn out_of_reach(v: f32, a: f32, b: f32, within: f32) -> bool { v < a.min(b) - within || v > a.max(b) + within }
@@ -248,31 +289,29 @@ impl Traffic {
         if !tiles((foot.0 - reach, foot.1 - reach), (foot.0 + reach, foot.1 + reach)).any(|t| self.passed[t]) { return None; }
         let near: Vec<Vec<&Mover>> = (0..self.looks.len()).map(|look| self.near(look, foot, reach)).collect();
         if near.iter().all(Vec::is_empty) { return None; }
-        let soft = plant.turn_for_each_push(metres);
-        let own = TAU * plant.swings_per_second(metres);
-        let step = 1.0 / LOOKS_PER_SECOND;
-        let holds = 1.0 + 2.0 * SHARE_OF_CRITICAL_BRAKING * own * step + (own * step).sq();
-        let (mut turn, mut speed) = (vec![0.0f32; plant.at.len()], vec![0.0f32; plant.at.len()]);
-        let mut looks: Vec<Vec<f32>> = Vec::with_capacity(near.len());
         let widest = near.iter().flatten().map(|m| m.half_wide_of_the_whole).fold(0.0, f32::max);
-        let mut met = false;
+        let mut swinging = Swinging::still(plant, metres, widest);
         let mut stands: Vec<Option<Vec<Point>>> = vec![None; near.len()];
-        for _ in 0..if self.comes_round { 2 } else { 1 } {
-            looks.clear();
-            for (look, bodies) in near.iter().enumerate() {
-                for i in 1..turn.len() {
-                    speed[i] = (speed[i] - own.sq() * step * turn[i]) / holds;
-                    turn[i] += speed[i] * step;
-                }
-                let was = turn.clone();
-                if !bodies.is_empty() && give_way(plant, stands[look].get_or_insert_with(|| stands_at(look as f32 * step)), &soft, bodies, metres, &mut turn) {
-                    met = true;
-                    carried_no_farther_than(SLIPS_ROUND_A_BODY_WHEN_CARRIED_THIS_MANY_HALF_WIDTHS * widest, plant, &mut turn);
-                    for i in 1..turn.len() { speed[i] = slowed_by(speed[i], (turn[i] - was[i]) / step); }
-                }
-                looks.push(turn.clone());
+        let mut look_at = |swinging: &mut Swinging, look: usize| !near[look].is_empty() && {
+            let stood = stands[look].get_or_insert_with(|| stands_at(look as f32 / LOOKS_PER_SECOND));
+            swinging.gives_way_to(&near[look], stood)
+        };
+        let mut looks: Vec<Vec<f32>> = Vec::with_capacity(near.len());
+        let mut met = false;
+        for _ in 0..if self.comes_round { MOST_ROUNDS_TO_SETTLE } else { 1 } {
+            let the_round_before = std::mem::take(&mut looks);
+            for look in 0..near.len() {
+                swinging.swings_back();
+                met |= look_at(&mut swinging, look);
+                looks.push(swinging.turn.clone());
             }
             if !met { return None; }
+            if the_round_before.first().is_some_and(|first| farthest_apart(first, &looks[0]) < SAME_TURN) { break; }
+        }
+        if self.comes_round {
+            swinging.swings_back();
+            look_at(&mut swinging, 0);
+            end_where_it_began(&mut looks, &swinging.turn);
         }
         Some(Given { looks, comes_round: self.comes_round })
     }
@@ -482,5 +521,23 @@ mod tests {
         let given = traffic.pushes(&plant, METRES, |_| plant.at.clone()).expect("it was met");
         let jump = (tip(&plant, &given, 0.0) - tip(&plant, &given, 3.999)).abs();
         assert!(jump < 0.1, "{jump}");
+    }
+
+    #[test]
+    fn what_is_still_leaning_at_the_end_is_brought_back_little_by_little() {
+        let mut looks: Vec<Vec<f32>> = (0..10).map(|k| vec![0.0, 0.1 * k as f32]).collect();
+        end_where_it_began(&mut looks, &[0.0, 1.0]);
+        assert!(looks.iter().all(|l| l[1].abs() < 1e-5), "{looks:?}");
+    }
+
+    #[test]
+    fn a_stem_that_a_body_passes_as_the_round_ends_stands_where_it_began() {
+        let plant = stem(0.15, 0.2);
+        let traffic = Traffic::of(8.0, true, |sec| { let since = (sec + 0.5).rem_euclid(8.0); vec![Mover { x: 290.0 + 20.0 * since, y: 192.0, vx: 20.0, vy: 0.0, half_wide: 3.0, half_wide_of_the_whole: 3.0 }] });
+        let given = traffic.pushes(&plant, METRES, |_| plant.at.clone()).expect("it was met");
+        let step = |k: usize| (tip(&plant, &given, k as f32 / LOOKS_PER_SECOND) - tip(&plant, &given, ((k + 1) as f32 / LOOKS_PER_SECOND).rem_euclid(8.0))).abs();
+        let many = (8.0 * LOOKS_PER_SECOND) as usize;
+        let largest = (0..many - 1).map(step).fold(0.0, f32::max);
+        assert!(step(many - 1) <= 1.05 * largest, "{} against {largest}", step(many - 1));
     }
 }

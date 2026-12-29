@@ -78,6 +78,7 @@ This writes `out/s405.png` and prints what the world is made of and what lives i
 | `--ticks T` | how long life grows (1000 if left out) |
 | `--out DIR` | where files go |
 | `--land wet=0.9,pull=0.2,star=0.7` | set rain, gravity and the star's colour, each 0 to 1 |
+| `--then 200:wet=0.1` | after that, change the weather and let life go on for 200 more steps |
 | `--look glass` | draw in stained glass |
 | `--season 0..1 --time 0..1` | time of year, and time of day counted from noon |
 | `--weather clear\|cloud\|rain\|snow\|moon` | look for a nearby day with this weather |
@@ -85,6 +86,7 @@ This writes `out/s405.png` and prints what the world is made of and what lives i
 | `--set rate=value` | change one rate |
 | `--grey` | draw only the shape of the land (fast) |
 | `--frames N` | also write N frames of a looping clip, or twice as many in a world whose slowest walker needs a longer loop |
+| `--map` | also write a map of what is where (the red channel is the kind of thing, green and blue are the creature's number) and a table of the creatures |
 | `--sound SECONDS` | also write the sound of the world, twice as long in the same case (experimental) |
 
 ## How it works

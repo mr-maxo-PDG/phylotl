@@ -96,8 +96,9 @@ impl Surge {
     }
 
     /// The little that gets out while the wall still holds: one slow beat after another, fainter the further it has come.
-    pub fn leaking(&self, sec: f32) -> impl Fn(f32, (f32, f32)) -> f32 {
+    pub fn leaking(&self, sec: f32, round_seconds: f32) -> impl Fn(f32, (f32, f32)) -> f32 {
         const SECONDS_BETWEEN_BEATS: f32 = 3.2;
+        let between = crate::vessel::beat_in_a_round(SECONDS_BETWEEN_BEATS, round_seconds);
         const SECONDS_A_BEAT_IS_SEEN: f32 = 0.9;
         const BEAT_FROM_A_PERSON_SQUARE_OF_FOOD: f32 = 0.45;
         const BRIGHTEST_BEAT: f32 = 0.75;
@@ -107,7 +108,7 @@ impl Surge {
         move |arrived, p| {
             let near = 1.0 - (p.0 - middle.0).hypot(p.1 - middle.1) / reach;
             if near <= 0.0 { return 0.0; }
-            let since_the_beat = (sec - arrived * SLOWER_THAN_WHEN_LET_GO).rem_euclid(SECONDS_BETWEEN_BEATS);
+            let since_the_beat = (sec - arrived * SLOWER_THAN_WHEN_LET_GO).rem_euclid(between);
             beat * near.sqrt() * (-since_the_beat / SECONDS_A_BEAT_IS_SEEN).exp()
         }
     }
@@ -130,7 +131,7 @@ impl Surge {
     pub fn draw(&self, g: &Ground, since: f32, px: &mut [[u8; 3]]) { self.light_up(g, &self.let_go(since), px); }
 
     #[cfg(feature = "default_look")]
-    pub fn draw_leak(&self, g: &Ground, sec: f32, px: &mut [[u8; 3]]) { self.light_up(g, &self.leaking(sec), px); }
+    pub fn draw_leak(&self, g: &Ground, sec: f32, round_seconds: f32, px: &mut [[u8; 3]]) { self.light_up(g, &self.leaking(sec, round_seconds), px); }
 
     /// Middle of what filled in this stretch of time, and how many cells of thread it was.
     pub fn front(&self, g: &Ground, from: f32, to: f32) -> Option<(f32, f32, f32)> {

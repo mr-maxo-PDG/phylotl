@@ -1,4 +1,4 @@
-use phylotl::{climate, day, ear, ground, history, land, law, motion, organ, pixels, sound, tone, wind};
+use phylotl::{body, climate, day, ear, ground, history, land, law, motion, organ, pixels, sound, tone, wind};
 use phylotl::{world, Look, Moment, Picture, Recipe, Scene, World};
 use ground::{Cell, H, W};
 use std::time::Instant;
@@ -7,10 +7,10 @@ use std::time::Instant;
 mod film;
 
 #[cfg(feature = "default_look")]
-const USAGE: &str = "phylotl --seed N --ticks T --out DIR [--snap t1,t2] [--bodies N] [--set rate=value]... [--land trait=0..1,...] [--figure CELLS] [--season 0..1] [--time SHARE_OF_DAY_PAST_NOON] [--look glass] [--weather any|clear|cloud|rain|snow|moon] [--climate] [--unweathered] [--frames N] [--plate] [--sound SECONDS [--ear X,Y|STEM] [--stems] [--shown LEFT,TOP,WIDE,HIGH] [--breaks SEC,X,Y,CELLS,CELLS_A_SECOND,fluid|frontFULL|HARDNESS/...|FILE] [--break SECOND [--moments s1,s2]]] | --rates";
+const USAGE: &str = "phylotl --seed N --ticks T --out DIR [--snap t1,t2] [--bodies N] [--set rate=value]... [--land trait=0..1,...] [--then STEPS:trait=0..1,...] [--figure CELLS] [--season 0..1] [--time SHARE_OF_DAY_PAST_NOON] [--look glass] [--map] [--weather any|clear|cloud|rain|snow|moon] [--climate] [--unweathered] [--frames N] [--plate] [--sound SECONDS [--ear X,Y|STEM] [--stems] [--shown LEFT,TOP,WIDE,HIGH] [--breaks SEC,X,Y,CELLS,CELLS_A_SECOND,fluid|frontFULL|HARDNESS/...|FILE] [--break SECOND [--moments s1,s2]]] | --rates";
 
 #[cfg(not(feature = "default_look"))]
-const USAGE: &str = "phylotl --seed N --ticks T --out DIR [--snap t1,t2] [--bodies N] [--set rate=value]... [--land trait=0..1,...] [--figure CELLS] [--season 0..1] [--time SHARE_OF_DAY_PAST_NOON] [--look glass] [--weather any|clear|cloud|rain|snow|moon] [--climate] [--unweathered] [--frames N] [--sound SECONDS [--ear X,Y|STEM] [--stems] [--shown LEFT,TOP,WIDE,HIGH] [--breaks SEC,X,Y,CELLS,CELLS_A_SECOND,fluid|frontFULL|HARDNESS/...|FILE]] | --rates";
+const USAGE: &str = "phylotl --seed N --ticks T --out DIR [--snap t1,t2] [--bodies N] [--set rate=value]... [--land trait=0..1,...] [--then STEPS:trait=0..1,...] [--figure CELLS] [--season 0..1] [--time SHARE_OF_DAY_PAST_NOON] [--look glass] [--map] [--weather any|clear|cloud|rain|snow|moon] [--climate] [--unweathered] [--frames N] [--sound SECONDS [--ear X,Y|STEM] [--stems] [--shown LEFT,TOP,WIDE,HIGH] [--breaks SEC,X,Y,CELLS,CELLS_A_SECOND,fluid|frontFULL|HARDNESS/...|FILE]] | --rates";
 
 const STEPS_TO_FULL_GROWTH: u32 = 1000;
 
@@ -32,6 +32,8 @@ fn main() {
     let (mut breaks_at, mut moments): (Option<f32>, Vec<f32>) = (None, vec![]);
     let mut tell = false;
     let mut look: Option<Look> = None;
+    let mut map = false;
+    let (mut then_ticks, mut then_laid): (u32, Vec<(String, f32)>) = (0, vec![]);
     let mut shown = sound::Shown::whole();
     let mut given: Vec<sound::Given> = vec![];
     while i < a.len() {
@@ -39,6 +41,7 @@ fn main() {
         if a[i] == "--tell" { tell = true; i += 1; continue; }
         #[cfg(feature = "default_look")]
         if a[i] == "--shapes" { shapes = true; i += 1; continue; }
+        if a[i] == "--map" { map = true; i += 1; continue; }
         #[cfg(feature = "default_look")]
         if a[i] == "--plate" { plate = true; i += 1; continue; }
         if a[i] == "--unweathered" { weathered = false; i += 1; continue; }
@@ -70,6 +73,11 @@ fn main() {
             "--frames" => frames = v.parse().expect("frames of one round of wind"),
             "--bodies" => bodies = v.parse().expect("bodies"),
             "--snap" => snap = v.split(',').map(|s| s.parse::<u32>().expect("snap")).collect(),
+            "--then" => {
+                let (n, traits) = v.split_once(':').expect("steps:trait=0..1,... with the traits left out for the same weather");
+                then_ticks = n.parse().expect("steps");
+                then_laid = traits.split(',').filter(|p| !p.is_empty()).map(|p| { let (k, x) = p.split_once('=').expect("trait=0..1"); (k.to_string(), x.parse().expect("number")) }).collect();
+            }
             "--land" => for p in v.split(',') {
                 let (k, x) = p.split_once('=').expect("trait=0..1");
                 laid.push((k.to_string(), x.parse().expect("number")));
@@ -109,6 +117,18 @@ fn main() {
         if snap.contains(&grown.life.tick) { snapped(&grown, look, figure, &format!("{out}/s{seed}_t{}.png", grown.life.tick)); }
     }
     println!("seed {seed}: {}", tell_growth(ticks));
+    if then_ticks > 0 {
+        let mut turned = grown.ground.land;
+        for (k, x) in &then_laid { assert!(turned.set(k, *x), "no land trait named {k}"); }
+        let there: Vec<usize> = (0..grown.life.bodies.len()).filter(|b| grown.life.bodies[*b].alive).collect();
+        let parts = |w: &World| w.life.bodies.iter().filter(|b| b.alive).map(|b| b.count).sum::<usize>();
+        let before = parts(&grown);
+        grown.turn_the_weather(turned);
+        println!("seed {seed}: the weather turns; {}", grown.year.as_ref().expect("a year").tell());
+        for _ in 0..then_ticks { grown.step(); }
+        let lived = there.iter().filter(|b| grown.life.bodies[**b].alive).count();
+        println!("seed {seed}: {then_ticks} steps after the turn: {lived} of {} still alive, {} born since, {before} parts then and {} now", there.len(), grown.life.bodies.iter().skip(there.last().map_or(0, |b| b + 1)).filter(|b| b.alive).count(), parts(&grown));
+    }
     let seconds = if secs > 0.0 { secs } else { wind::ROUND_SECONDS };
     #[cfg(feature = "default_look")]
     let each_walks_its_own_round = breaks_at.is_none();
@@ -126,6 +146,10 @@ fn main() {
     let mut still = picture(0.0);
     if figure > 4.0 { pixels::figures(g, figure, &mut still.pixels); }
     std::fs::write(format!("{out}/s{seed}.png"), still.png()).expect("write png");
+    if map {
+        std::fs::write(format!("{out}/m{seed}.png"), scene.what_is_where().png()).expect("write map");
+        std::fs::write(format!("{out}/m{seed}.txt"), tell_bodies(life)).expect("write bodies");
+    }
     if secs > 0.0 { let motion = motion::Motion::of(g, life, wind, secs); hear(&sound::World { sea: Some(&scene.sea), shoals: Some(&scene.shoals), given: &given, shown, ..sound::World::of(g, life, &scene.flock, &scene.flight, wind, &motion) }, seed, secs, &ear, stems, &out); }
     std::thread::scope(|s| for lane in 0..3 { let (scene, out, picture) = (&scene, &out, &picture); s.spawn(move || for k in (lane..frames).step_by(3) {
         std::fs::write(format!("{out}/s{seed}_f{k:02}.png"), picture(scene.wind.round_seconds * k as f32 / frames as f32).png()).expect("write png");
@@ -175,8 +199,14 @@ fn main() {
     }
 }
 
-
-
+fn tell_bodies(life: &body::Life) -> String {
+    let told = life.bodies.iter().enumerate().filter(|(_, b)| b.alive).map(|(nth, b)| {
+        let (walked, swims, leg_pairs) = b.walk.as_ref().map_or((-1.0, false, 0), |w| (w.walked, w.swims, w.limbs.len()));
+        let [light, water, dead] = b.intake;
+        format!("{},{},{},{},{},{},{walked:.0},{swims},{leg_pairs},{:.1},{:.1},{light:.3},{water:.3},{dead:.3}\n", nth + 1, b.line, b.count, b.t.stiff > 0.3, b.t.taste, b.s, b.flesh_eaten, b.store)
+    });
+    std::iter::once("number_in_map,generations_since_the_first,parts,stiff,taste_0_light_1_dead_matter,size,cells_walked_or_minus_1_if_rooted,swims,leg_pairs,flesh_eaten,store,last_step_light,last_step_water,last_step_dead_matter\n".to_string()).chain(told).collect()
+}
 
 fn hear(w: &sound::World, seed: u64, secs: f32, ear: &str, stems: bool, out: &str) {
     let (g, flock) = (w.g, w.flock);

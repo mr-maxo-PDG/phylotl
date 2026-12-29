@@ -349,12 +349,14 @@ impl Release {
 
     pub fn at(&self, sec: f32) -> &Moment { &self.moments[((sec * FRAMES_PER_SECOND as f32).round() as usize).min(self.moments.len() - 1)] }
 
+    pub fn broke_away_by(&self, sec: f32) -> BTreeSet<usize> { self.dug.iter().chain(&self.wall[..self.at(sec).gone]).copied().collect() }
+
     pub fn ground_at(&self, g: &Ground, s: &Shut, sec: f32, lamps_inside: &[f32]) -> Ground {
         const LAMP_OF_FULL_LIGHT: f32 = 0.9;
         let m = self.at(sec);
         let mut now = g.clone();
         for i in s.cells.iter().filter(|i| g.cell[**i] == Cell::Water).chain(&self.dug).chain(&self.wall[..m.gone]) { (now.cell[*i], now.under[*i]) = (Cell::Air, true); }
-        let fell_away: BTreeSet<usize> = self.dug.iter().chain(&self.wall[..m.gone]).copied().collect();
+        let fell_away = self.broke_away_by(sec);
         for t in &mut now.net.threads {
             let middle = at((0.5 * (t.a.0 + t.b.0)).clamp(0.0, W as f32 - 1.0) as usize, (0.5 * (t.a.1 + t.b.1)).clamp(0.0, H as f32 - 1.0) as usize);
             if fell_away.contains(&middle) { (t.b, t.r) = (t.a, 0.0); }
